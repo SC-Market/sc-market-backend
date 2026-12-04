@@ -20,6 +20,7 @@ import type { Knex } from "knex"
 import { canModifyListing } from "../../api/routes/v2/util/listing-permissions.js"
 import { getOrCreateVariant } from "./variant.service.js"
 import { auditService } from "../audit/audit.service.js"
+import { isListingLocked } from "../../api/routes/v2/util/listing-locked.js"
 
 export type StockOperation = "set" | "add" | "sub"
 
@@ -75,7 +76,7 @@ async function loadEditableListing(
     )
   }
 
-  if (listing.status === "sold" || listing.status === "cancelled") {
+  if (isListingLocked(listing.status)) {
     throw new ListingQuickEditError(
       `Cannot update a ${listing.status} listing`,
       400,

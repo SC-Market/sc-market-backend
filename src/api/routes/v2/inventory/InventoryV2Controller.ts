@@ -14,6 +14,7 @@ import { getOrCreateVariant } from "../../../../services/market-v2/variant.servi
 import logger from "../../../../logger/logger.js"
 import { auditService } from "../../../../services/audit/audit.service.js"
 import { clampPagination } from "../util/pagination.js"
+import { isListingLocked, lockedListingMessage } from "../util/listing-locked.js"
 
 interface CreateInventoryLotRequest {
   game_item_id?: string | null
@@ -234,6 +235,11 @@ export class InventoryV2Controller extends BaseController {
     const { canModifyListingStock } = await import("../util/listing-permissions.js")
     if (!(await canModifyListingStock({ shop_id: listing.shop_id }, userId))) {
       throw this.throwForbidden("You don't own this listing")
+    }
+    if (isListingLocked(listing.status)) {
+      throw this.throwValidationError(`Cannot list stock on a ${listing.status} listing`, [
+        { field: "listing_id", message: lockedListingMessage(listing.status) },
+      ])
     }
 
     // Get the listing_item to set item_id

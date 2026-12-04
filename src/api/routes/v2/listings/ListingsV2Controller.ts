@@ -58,6 +58,7 @@ import { clampPagination } from "../util/pagination.js"
 import { searchQualityValueSql, summarizeSearchItems } from "./search-item-summaries.js"
 import { ImageUploadUserError } from "../../../../clients/image-lambda/image-upload-error.js"
 import { imageUploadValidationError } from "../images/image-upload-errors.js"
+import { isListingLocked, lockedListingMessage } from "../util/listing-locked.js"
 
 /**
  * Response for creating a listing
@@ -1633,15 +1634,10 @@ export class ListingsV2Controller extends BaseController {
         }
 
         // 2. Prevent editing sold or cancelled listings (Requirement 17.7)
-        if (listing.status === "sold" || listing.status === "cancelled") {
+        if (isListingLocked(listing.status)) {
           this.throwValidationError(
             `Cannot update listing with status: ${listing.status}`,
-            [
-              {
-                field: "status",
-                message: `Listings with status '${listing.status}' cannot be edited`,
-              },
-            ],
+            [{ field: "status", message: lockedListingMessage(listing.status) }],
           )
         }
 
@@ -2189,6 +2185,12 @@ export class ListingsV2Controller extends BaseController {
     if (listing.status === 'cancelled') {
       return { message: 'Listing already archived' }
     }
+    // Sold is final: archiving would turn it into a cancelled listing
+    if (listing.status === 'sold') {
+      this.throwValidationError('Cannot archive a sold listing', [
+        { field: 'status', message: lockedListingMessage('sold') },
+      ])
+    }
 
     await db('listings').where('listing_id', id).update({ status: 'cancelled', updated_at: db.fn.now() })
     return { message: 'Listing archived successfully' }
@@ -2253,6 +2255,11 @@ export class ListingsV2Controller extends BaseController {
     const listing = await db('listings').where('listing_id', id).first()
     if (!listing) throw this.throwNotFound('Listing', id)
     if (!(await canModifyListing(listing, userId))) throw this.throwForbidden('You do not own this listing')
+    if (isListingLocked(listing.status)) {
+      throw this.throwValidationError(`Cannot add photos to a ${listing.status} listing`, [
+        { field: 'status', message: lockedListingMessage(listing.status) },
+      ])
+    }
 
     const files = (request as any).files as Express.Multer.File[]
     if (!files || files.length === 0) {

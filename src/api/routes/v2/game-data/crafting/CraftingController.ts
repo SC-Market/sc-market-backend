@@ -41,6 +41,7 @@ import {
 } from "./crafting.types.js"
 import logger from "../../../../../logger/logger.js"
 import { clampPagination } from "../../util/pagination.js"
+import { LOCKED_LISTING_STATUSES } from "../../util/listing-locked.js"
 
 /** Row shape of the `game_items` id/name lookup used to label input materials */
 interface GameItemNameRow {
@@ -792,6 +793,8 @@ export class CraftingController extends BaseController {
         )
         .whereIn("l.shop_id", knex("shops").where("owner_user_id", user_id).select("shop_id"))
         .where("sl.listed", true)
+        // Stock on sold or archived listings isn't available
+        .whereNotIn("l.status", LOCKED_LISTING_STATUSES)
 
       // Build material availability map: game_item_id -> { total_quantity, quality_tiers, lot_ids }
       const materialAvailability = new Map<

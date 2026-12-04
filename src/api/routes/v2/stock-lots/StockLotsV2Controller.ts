@@ -32,6 +32,7 @@ import logger from "../../../../logger/logger.js"
 import { activeAllocatedByLot } from "../../../../services/allocation/v2-order-allocation.service.js"
 import { auditService } from "../../../../services/audit/audit.service.js"
 import { clampPagination } from "../util/pagination.js"
+import { isListingLocked, lockedListingMessage, LOCKED_LISTING_STATUSES } from "../util/listing-locked.js"
 
 /**
  * Row shape of the enriched stock-lot query: `listing_item_lots` joined with
@@ -110,7 +111,7 @@ export class StockLotsV2Controller extends BaseController {
     const item = await db('listing_items as li')
       .join('listings as l', 'li.listing_id', 'l.listing_id')
       .where('li.item_id', requestBody.item_id)
-      .first('li.item_id', 'l.listing_id', 'li.game_item_id', 'l.shop_id')
+      .first('li.item_id', 'l.listing_id', 'li.game_item_id', 'l.shop_id', 'l.status')
 
     if (!item) {
       this.throwNotFound('Listing item', requestBody.item_id)
@@ -118,6 +119,11 @@ export class StockLotsV2Controller extends BaseController {
 
     if (!(await canModifyListingStock({ shop_id: item.shop_id }, userId))) {
       this.throwForbidden('You do not have permission to add stock to this listing')
+    }
+    if (isListingLocked(item.status)) {
+      this.throwValidationError(`Cannot add stock to a ${item.status} listing`, [
+        { field: 'item_id', message: lockedListingMessage(item.status) },
+      ])
     }
 
     // Get or create variant
@@ -318,6 +324,11 @@ export class StockLotsV2Controller extends BaseController {
         )
 
       // Apply filters (Requirements 20.2-20.7)
+      // Stock of sold or archived listings can't change: it stays out of the
+      // stock views unless that one listing is asked for.
+      if (!listing_id) {
+        query = query.whereNotIn("lst.status", LOCKED_LISTING_STATUSES)
+      }
       if (listing_id) {
         query = query.where("li.listing_id", listing_id)
       }
@@ -495,7 +506,7 @@ export class StockLotsV2Controller extends BaseController {
           .join("listing_items as li", "sl.item_id", "li.item_id")
           .join("listings as l", "li.listing_id", "l.listing_id")
           .where("sl.lot_id", id)
-          .select("sl.*", "l.shop_id")
+          .select("sl.*", "l.shop_id", "l.status as listing_status")
           .first()
 
         if (!lot) {
@@ -505,6 +516,11 @@ export class StockLotsV2Controller extends BaseController {
         // Verify ownership
         if (!(await canModifyListingStock({ shop_id: lot.shop_id }, userId))) {
           this.throwForbidden("You do not have permission to update this stock lot")
+        }
+        if (isListingLocked(lot.listing_status)) {
+          this.throwValidationError(`Cannot change stock of a ${lot.listing_status} listing`, [
+            { field: "lot_id", message: lockedListingMessage(lot.listing_status) },
+          ])
         }
 
         // 2. Validate updates
@@ -740,7 +756,7 @@ export class StockLotsV2Controller extends BaseController {
           .join("listing_items as li", "sl.item_id", "li.item_id")
           .join("listings as l", "li.listing_id", "l.listing_id")
           .whereIn("sl.lot_id", lotIds)
-          .select("sl.lot_id", "l.shop_id")
+          .select("sl.lot_id", "l.shop_id", "l.status as listing_status")
 
         // Create a map for quick lookup
         const lotMap = new Map(lots.map((lot) => [lot.lot_id, lot]))
@@ -766,6 +782,15 @@ export class StockLotsV2Controller extends BaseController {
                 lot_id: update.lot_id,
                 success: false,
                 error: "You do not have permission to update this stock lot",
+              })
+              failureCount++
+              continue
+            }
+            if (isListingLocked(lot.listing_status)) {
+              results.push({
+                lot_id: update.lot_id,
+                success: false,
+                error: lockedListingMessage(lot.listing_status),
               })
               failureCount++
               continue
@@ -896,11 +921,16 @@ export class StockLotsV2Controller extends BaseController {
       .join("listing_items as li", "sl.item_id", "li.item_id")
       .join("listings as l", "li.listing_id", "l.listing_id")
       .where("sl.lot_id", id)
-      .select("sl.*", "l.shop_id")
+      .select("sl.*", "l.shop_id", "l.status as listing_status")
       .first()
 
     if (!lot) throw this.throwNotFound("Stock lot", id)
     if (!(await canModifyListingStock({ shop_id: lot.shop_id }, userId))) throw this.throwForbidden("You do not own this stock lot")
+    if (isListingLocked(lot.listing_status)) {
+      throw this.throwValidationError(`Cannot delete stock of a ${lot.listing_status} listing`, [
+        { field: "lot_id", message: lockedListingMessage(lot.listing_status) },
+      ])
+    }
 
     // Units held for open orders would have nowhere to go back to.
     if ((await activeAllocatedByLot(db, [id])).get(id)) {
