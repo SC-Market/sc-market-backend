@@ -1,3 +1,5 @@
+-- Seed admin for fresh local/CI databases. discord_id is a placeholder:
+-- put the admin's Discord account ID here (production data is not seeded from this file).
 INSERT INTO public.accounts(username, rsi_confirmed, display_name, discord_id, role, official_server_id, discord_thread_channel_id) VALUES ('Khuzdul', true, 'Khuzdul', 100000000000000001, 'admin', 1003056231591727264, 1072580369251041330);
 
 -- Grant execute permission to appropriate roles
