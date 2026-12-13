@@ -591,12 +591,12 @@ export async function createBuyOrder(data: any): Promise<DBBuyOrder[]> {
  */
 export async function requestReviewRevision(
   review_id: string,
-  requester_id: string,
+  order_id: string,
   message?: string,
-): Promise<DBReview> {
+): Promise<DBReview | undefined> {
   const now = new Date()
   const [review] = await knex()<DBReview>("order_reviews")
-    .where({ review_id })
+    .where({ review_id, order_id })
     .update({
       revision_requested: true,
       revision_requested_at: now,
