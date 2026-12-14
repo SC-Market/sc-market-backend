@@ -9,9 +9,16 @@ import {
 } from "../util/response.js"
 import { ErrorCode } from "../util/error-codes.js"
 import logger from "../../../../logger/logger.js"
-import { getMfaEnforcement } from "../../../../services/mfa/config.js"
+import {
+  getMfaEnforcement,
+  mfaFailClosed,
+} from "../../../../services/mfa/config.js"
 import { getMfaService } from "../../../../services/mfa/instance.js"
-import { isStepUpFresh, stepUpError } from "../../../util/step-up.js"
+import {
+  isStepUpFresh,
+  stepUpError,
+  stepUpErrorStatus,
+} from "../../../util/step-up.js"
 import { auditLogService } from "../../../../services/audit-log/audit-log.service.js"
 import { isSiteAdmin } from "../../../util/site-role.js"
 import { isRetiredScope } from "../../../util/token-scope-catalog.js"
@@ -79,12 +86,17 @@ async function adminTokenGrant(
   scopes: string[],
   expiresAt: Date | null,
 ): Promise<{ mfaAt: Date | null } | undefined> {
-  if (!scopes.some(isAdminOnlyScope) || getMfaEnforcement() !== "enforce") {
+  if (!scopes.some(isAdminOnlyScope)) return { mfaAt: null }
+  // Fail-closed (MFA key missing in production) continues: the step-up
+  // check below refuses with MFA_NOT_CONFIGURED.
+  if (getMfaEnforcement() !== "enforce" && !mfaFailClosed()) {
     return { mfaAt: null }
   }
   if (!(await isStepUpFresh(req))) {
     const err = stepUpError()
-    res.status(403).json(createErrorResponse(err.code, err.message))
+    res
+      .status(stepUpErrorStatus(err))
+      .json(createErrorResponse(err.code, err.message))
     return undefined
   }
   if (!expiresAt || expiresAt.getTime() - Date.now() > ADMIN_TOKEN_MAX_LIFETIME_MS) {

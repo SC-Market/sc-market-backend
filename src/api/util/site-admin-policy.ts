@@ -12,23 +12,35 @@
  * - Requests from a custom-domain origin never get admin power
  *   (custom-domain-isolation-design.md QW4): the org controls the JavaScript
  *   on that origin.
+ * - An API token needs an admin-only scope (admin, moderation:*), whatever
+ *   the MFA mode: a "full" or profile token of an admin is a user's token.
  * - With admin MFA enforcement on (ADMIN_MFA_ENFORCE, see
  *   services/mfa/config.ts), the session needs an MFA within 24 h that is
  *   newer than the account's mfa_changed_at; an API token needs an
  *   admin-only scope minted under a step-up (services/mfa/policy.ts).
+ * - Enforcement on but the MFA key missing, in production (mfaFailClosed):
+ *   nobody gets admin power (MFA_NOT_CONFIGURED, 503).
  */
 
 import type { Request } from "express"
 import { SiteRole, isSiteAdmin } from "./site-role.js"
 import { isCustomOriginRequest } from "../middleware/custom-origin.js"
-import { getMfaEnforcement } from "../../services/mfa/config.js"
-import { adminMfaSatisfied } from "../../services/mfa/policy.js"
+import { getMfaEnforcement, mfaFailClosed } from "../../services/mfa/config.js"
+import {
+  adminMfaSatisfied,
+  hasAdminOnlyScope,
+} from "../../services/mfa/policy.js"
 import { getMfaService } from "../../services/mfa/instance.js"
 import { createErrorResponse } from "../routes/v1/util/response.js"
 import { ErrorCode } from "../routes/v1/util/error-codes.js"
 import { BusinessLogicError } from "../routes/v1/util/errors.js"
 
-export type AdminLockReason = "custom_origin" | "mfa_enrollment" | "mfa_required"
+export type AdminLockReason =
+  | "custom_origin"
+  | "token_scope"
+  | "mfa_enrollment"
+  | "mfa_required"
+  | "mfa_unconfigured"
 
 function mask(req: Request, reason: AdminLockReason): void {
   req.user = { ...req.user!, role: SiteRole.User }
@@ -42,7 +54,18 @@ export async function applySiteRolePolicy(req: Request): Promise<void> {
 
   if (isCustomOriginRequest(req)) return mask(req, "custom_origin")
 
-  if (getMfaEnforcement() !== "enforce") return
+  if (
+    req.auth?.method === "token" &&
+    !hasAdminOnlyScope(req.auth.tokenScopes)
+  ) {
+    return mask(req, "token_scope")
+  }
+
+  const mode = getMfaEnforcement()
+  if (mode !== "enforce") {
+    if (mfaFailClosed()) mask(req, "mfa_unconfigured")
+    return
+  }
   const mfa = getMfaService()
   const changedAt = await mfa.mfaChangedAt(user.user_id)
   if (adminMfaSatisfied(req.auth, changedAt)) return
@@ -59,9 +82,14 @@ export function isAdminAccount(req: Request): boolean {
 }
 
 const LOCK_ERRORS: Record<
-  Exclude<AdminLockReason, "custom_origin">,
+  Exclude<AdminLockReason, "custom_origin" | "token_scope">,
   { code: ErrorCode; message: string }
 > = {
+  mfa_unconfigured: {
+    code: ErrorCode.MFA_NOT_CONFIGURED,
+    message:
+      "Admin features are unavailable: two-factor authentication is not configured on this server",
+  },
   mfa_enrollment: {
     code: ErrorCode.MFA_ENROLLMENT_REQUIRED,
     message: "Set up two-factor authentication to use admin features",
@@ -78,9 +106,16 @@ const LOCK_ERRORS: Record<
  */
 export function adminLockError(req: Request): BusinessLogicError | null {
   const reason = req.adminLocked
-  if (!reason || reason === "custom_origin") return null
+  if (!reason || reason === "custom_origin" || reason === "token_scope") {
+    return null
+  }
   const { code, message } = LOCK_ERRORS[reason]
   return new BusinessLogicError(code, message)
+}
+
+/** HTTP status for a v1 admin gate refusing this request. */
+export function adminLockStatus(req: Request): number {
+  return req.adminLocked === "mfa_unconfigured" ? 503 : 403
 }
 
 export function adminLockResponse(req: Request) {

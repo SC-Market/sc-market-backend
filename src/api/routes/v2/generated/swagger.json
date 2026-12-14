@@ -7240,12 +7240,22 @@
 					},
 					"timestamp": {
 						"type": "string"
+					},
+					"admin_mfa": {
+						"type": "string",
+						"enum": [
+							"enforce",
+							"off",
+							"unconfigured"
+						],
+						"description": "Admin MFA enforcement. \"unconfigured\" means ADMIN_MFA_ENFORCE is on but\nMFA_ENC_KEYS is missing or invalid: in production admin features and\nstep-up actions are then refused until the key is fixed."
 					}
 				},
 				"required": [
 					"status",
 					"version",
-					"timestamp"
+					"timestamp",
+					"admin_mfa"
 				],
 				"type": "object",
 				"additionalProperties": false

@@ -29,7 +29,11 @@ vi.mock("rate-limiter-flexible", () => {
 import { applySiteRolePolicy } from "../../../api/util/site-admin-policy.js"
 import { adminAuthorized } from "../../../api/middleware/auth.js"
 import { expressAuthentication } from "../../../api/routes/v2/middleware/tsoa-auth.js"
-import { isStepUpFresh } from "../../../api/util/step-up.js"
+import {
+  isStepUpFresh,
+  stepUpError,
+  stepUpErrorStatus,
+} from "../../../api/util/step-up.js"
 import { adminMfaSatisfied, stepUpSatisfied, type RequestAuth } from "../policy.js"
 import { isSiteAdmin } from "../../../api/util/site-role.js"
 
@@ -142,9 +146,55 @@ describe("enforcement OFF (rollback)", () => {
 
 describe("enforcement ON but MFA_ENC_KEYS missing", () => {
   beforeEach(() => setEnv("true", null))
+  afterEach(() => {
+    process.env.NODE_ENV = saved.NODE_ENV
+  })
 
-  it("does not lock admins out of features they could not unlock", async () => {
+  it("outside production, does not lock admins out of features they could not unlock", async () => {
+    process.env.NODE_ENV = "test"
     const r = req(ADMIN, { method: "jwt", sid: "s" })
+    await applySiteRolePolicy(r)
+    expect(isSiteAdmin(r.user)).toBe(true)
+  })
+
+  it("in production, fails closed: no admin power, no step-up, 503 MFA_NOT_CONFIGURED", async () => {
+    process.env.NODE_ENV = "production"
+    const r = req(ADMIN, { method: "jwt", sid: "s", mfaAt: now() - 10 })
+    await applySiteRolePolicy(r)
+    expect(isSiteAdmin(r.user)).toBe(false)
+    expect(r.adminLocked).toBe("mfa_unconfigured")
+    expect(await v1Admin(r)).toBe("MFA_NOT_CONFIGURED")
+    expect(await v2Admin(r)).toBe("MFA_NOT_CONFIGURED")
+    expect(await isStepUpFresh(r)).toBe(false)
+    expect(stepUpError().code).toBe("MFA_NOT_CONFIGURED")
+    expect(stepUpErrorStatus(stepUpError())).toBe(503)
+
+    const { res, out } = mockRes()
+    await adminAuthorized(r, res, () => undefined)
+    expect(out.status).toBe(503)
+  })
+
+  it("in production, leaves regular users alone", async () => {
+    process.env.NODE_ENV = "production"
+    const r = req(USER, { method: "jwt", sid: "s" })
+    await applySiteRolePolicy(r)
+    expect(r.adminLocked).toBeUndefined()
+    expect(r.user).toMatchObject({ role: "user" })
+  })
+})
+
+describe("API tokens and admin power (any MFA mode)", () => {
+  beforeEach(() => setEnv("false"))
+
+  it("a token without an admin-only scope gets no admin power", async () => {
+    const r = req(ADMIN, { method: "token", tokenScopes: ["full"] })
+    await applySiteRolePolicy(r)
+    expect(isSiteAdmin(r.user)).toBe(false)
+    expect(r.adminLocked).toBe("token_scope")
+  })
+
+  it("a token with the admin scope keeps it while enforcement is off", async () => {
+    const r = req(ADMIN, { method: "token", tokenScopes: ["admin"] })
     await applySiteRolePolicy(r)
     expect(isSiteAdmin(r.user)).toBe(true)
   })
