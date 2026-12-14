@@ -10,11 +10,22 @@
 import { describe, it, expect, beforeEach, vi } from "vitest"
 import type { Mock } from "vitest"
 
-const h = vi.hoisted(() => ({ queried: [] as string[] }))
+const h = vi.hoisted(() => ({
+  queried: [] as string[],
+  accountRow: null as { user_id: string } | null,
+}))
 
 vi.mock("../../../../clients/database/knex-db.js", () => {
   const knex: any = (table: string) => {
     h.queried.push(table)
+    if (table === "accounts" && h.accountRow) {
+      const q: any = {
+        where: () => q,
+        orWhere: () => q,
+        first: async () => h.accountRow,
+      }
+      return q
+    }
     throw new Error(`unexpected query on ${table}`)
   }
   knex.fn = { now: () => "now()" }
@@ -73,6 +84,7 @@ describe("transferShop", () => {
   beforeEach(() => {
     vi.clearAllMocks()
     h.queried.length = 0
+    h.accountRow = null
     ;(getShopById as Mock).mockResolvedValue(orgShop)
   })
 
@@ -103,5 +115,23 @@ describe("transferShop", () => {
       }),
     ).rejects.toMatchObject({ code: "FORBIDDEN" })
     expect(h.queried).toEqual([])
+  })
+
+  it("refuses giving a shop to another user without their consent", async () => {
+    ;(getShopById as Mock).mockResolvedValue({
+      ...orgShop,
+      owner_user_id: "alice",
+      owner_contractor_id: null,
+    })
+    h.accountRow = { user_id: "bob" }
+    await expect(
+      new ShopsV2Controller().transferShop(
+        asUser("alice"),
+        "5a1e0000-0000-4000-8000-000000000001",
+        { target_type: "user", target_id: "bob" },
+      ),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" })
+    // Refused before anything is written.
+    expect(h.queried).toEqual(["accounts"])
   })
 })
