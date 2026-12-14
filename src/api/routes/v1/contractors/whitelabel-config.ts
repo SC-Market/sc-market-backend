@@ -9,7 +9,10 @@ import { ErrorCode } from "../util/error-codes.js"
 import { User } from "../api-models.js"
 import { DBOrgWhitelabelConfig, DBOrgSidebarConfig } from "../../../../clients/database/db-models.js"
 import { validateRedirectPath } from "../../../util/oauth-state.js"
-import { effectiveRequireMembership } from "./whitelabel-rules.js"
+import {
+  effectiveRequireMembership,
+  isValidSidebarCustomPath,
+} from "./whitelabel-rules.js"
 import { requireBrandingUnlocked } from "./premium-gate.js"
 
 const knex = () => getKnex()
@@ -125,7 +128,13 @@ whitelabelConfigRouter.get("/sidebar", valid_contractor, readRateLimit, async (r
       .where({ contractor_id: contractor.contractor_id })
       .orderBy("sort_order", "asc")
 
-    res.json(createResponse(items))
+    // Links saved before custom_path was checked like homepage_path (e.g.
+    // "//host") are not served.
+    res.json(
+      createResponse(
+        items.filter((i) => !i.custom_path || isValidSidebarCustomPath(i.custom_path)),
+      ),
+    )
   } catch (error) {
     res.status(500).json(createErrorResponse(ErrorCode.INTERNAL_SERVER_ERROR, "Failed to get sidebar config"))
   }
@@ -157,15 +166,13 @@ whitelabelConfigRouter.put(
           ))
           return
         }
-        // Validate custom_path: must be a relative path (/) or https:// URL
-        if (item.custom_path) {
-          if (!item.custom_path.startsWith("/") && !item.custom_path.startsWith("https://")) {
-            res.status(400).json(createErrorResponse(
-              ErrorCode.VALIDATION_ERROR,
-              "custom_path must start with / or https://",
-            ))
-            return
-          }
+        // Validate custom_path: a site path (/...) or an https:// URL
+        if (item.custom_path && !isValidSidebarCustomPath(item.custom_path)) {
+          res.status(400).json(createErrorResponse(
+            ErrorCode.VALIDATION_ERROR,
+            "custom_path must be a path on this site (/...) or an https:// URL",
+          ))
+          return
         }
       }
 
