@@ -40,6 +40,10 @@ import logger from "../../../../logger/logger.js"
 import { assertSameRealm } from "../../../../services/test-accounts/isolation.js"
 import type { OrderStatus } from "../../../../clients/database/db-models.js"
 import { clampPagination } from "../util/pagination.js"
+import { has_permission } from "../../v1/util/permissions.js"
+
+/** order_offers.status values of an offer that is no longer open. */
+const CLOSED_OFFER_STATUSES = new Set(["accepted", "rejected", "counteroffered"])
 
 /** Row shape of the `game_items` id/name lookup used to snapshot item names */
 interface GameItemNameRow {
@@ -374,11 +378,21 @@ export class RequisitionsV2Controller extends BaseController {
     const session = await knex("offer_sessions").where({ id: offer.session_id }).first()
     if (!session) throw this.throwNotFound("Offer session", offer.session_id)
 
+    // The buyer, the assigned seller, or an org member who can manage the
+    // org's orders; membership alone is not enough.
     if (session.customer_id !== userId && session.assigned_id !== userId) {
-      const contractorIds = await this.getUserContractorIds(userId)
-      if (!session.contractor_id || !contractorIds.includes(session.contractor_id)) {
+      if (
+        !session.contractor_id ||
+        !(await has_permission(session.contractor_id, userId, "manage_orders"))
+      ) {
         throw this.throwForbidden("Not authorized to modify this offer")
       }
+    }
+
+    // Only an offer still under negotiation can change: not one that was
+    // accepted, rejected or replaced by a counter-offer.
+    if (session.status !== "active" || CLOSED_OFFER_STATUSES.has(offer.status)) {
+      throw this.throwConflict("This offer can no longer be changed")
     }
 
     // Validate game items exist
