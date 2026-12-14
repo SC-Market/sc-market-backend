@@ -9,6 +9,7 @@ import {
   createSignedState,
   stateNonceMatches,
   verifySignedStateToken,
+  isStateRedirectPath,
   resolveSameOriginRedirect,
 } from "../util/oauth-state.js"
 import { isOriginAllowed } from "../util/allowed-origins.js"
@@ -143,15 +144,16 @@ export function setupAuthRoutes(app: Application, frontendUrl: URL): void {
     authInitLimit,
     async (req: Request, res: Response, next: NextFunction) => {
       const query = req.query as { path?: string; action?: string; origin?: string }
-      const path = query.path || ""
       const action =
         query.action === "signup" ? "signup" : query.action === "link" ? "link" : "signin"
       const origin = query.origin || ""
 
       // Validate the redirect path
-      if (!validateRedirectPath(path)) {
+      if (!validateRedirectPath(query.path || "")) {
         return res.status(400).json({ error: "Invalid redirect path" })
       }
+      // A path with ":" can't go into the state; land on the home page.
+      const path = isStateRedirectPath(query.path || "") ? query.path || "" : ""
 
       // Linking attaches the Discord account to whoever is logged in, so it
       // must start from a logged-in browser.
@@ -301,13 +303,15 @@ export function setupAuthRoutes(app: Application, frontendUrl: URL): void {
     authInitLimit,
     async (req: Request, res: Response, next: NextFunction) => {
       const query = req.query as { path?: string; action?: string; origin?: string }
-      const path = query.path || "/market"
       const action = query.action === "signup" ? "signup" : "signin"
 
       // Validate the redirect path
-      if (!validateRedirectPath(path)) {
+      if (!validateRedirectPath(query.path || "/market")) {
         return res.status(400).json({ error: "Invalid redirect path" })
       }
+      // A path with ":" can't go into the state; land on the market instead.
+      const requested = query.path || "/market"
+      const path = isStateRedirectPath(requested) ? requested : "/market"
 
       // Store redirect info in a signed cookie (works without sessions)
       if (!env.SESSION_SECRET) {

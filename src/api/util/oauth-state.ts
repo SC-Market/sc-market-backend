@@ -74,11 +74,7 @@ export function createSignedState(
   action: OAuthAction = "signin",
   origin: string = "",
 ): { token: string; nonce: string } {
-  const token = createSignedStateToken(path, secret, action, origin)
-  const nonce = Buffer.from(token.split(":")[0], "base64url")
-    .toString("utf-8")
-    .split(":")[0]
-  return { token, nonce }
+  return mintState(path, secret, action, origin)
 }
 
 /** Constant-time comparison of the browser-held nonce with the state's nonce. */
@@ -93,8 +89,87 @@ export function stateNonceMatches(
 }
 
 /**
- * Creates a signed state token that includes CSRF protection, redirect path, action, and origin
- * Format: base64(csrfToken:path:action:origin):signature
+ * Whether a redirect path may go into an OAuth state. Besides
+ * validateRedirectPath, a ":" is refused: no site path needs one, and the
+ * pre-v2 state format used ":" as its field separator.
+ */
+export function isStateRedirectPath(path: string): boolean {
+  return validateRedirectPath(path) && !path.includes(":")
+}
+
+/** How long a state stays valid: the OAuth round-trip, with room to spare. */
+export const STATE_TTL_SECONDS = 15 * 60
+
+/**
+ * State tokens of the pre-v2 format (fields joined with ":", no expiry) are
+ * still accepted for this long after the process starts, so a login that was
+ * in flight during a deploy completes. After that they are refused.
+ */
+const LEGACY_STATE_ACCEPTED_UNTIL = Date.now() + STATE_TTL_SECONDS * 1000
+
+/** Domain separation: a v2 signature can never verify a legacy payload. */
+const V2_SIGNING_PREFIX = "scm-oauth-state.v2\n"
+
+interface StatePayloadV2 {
+  v: 2
+  /** CSRF nonce, also stored in the browser. */
+  n: string
+  /** Redirect path. */
+  p: string
+  a: OAuthAction
+  /** Frontend origin to return to (checked against the allowlist on use). */
+  o: string
+  /** Expiry, unix seconds. */
+  e: number
+}
+
+function sign(secret: string, data: string): string {
+  return createHmac("sha256", secret).update(data).digest("hex")
+}
+
+function signatureMatches(signature: string, expected: string): boolean {
+  return (
+    signature.length === expected.length &&
+    timingSafeEqual(Buffer.from(signature), Buffer.from(expected))
+  )
+}
+
+function mintState(
+  path: string,
+  secret: string,
+  action: OAuthAction,
+  origin: string,
+  nowMs = Date.now(),
+): { token: string; nonce: string } {
+  if (!isStateRedirectPath(path)) {
+    throw new Error("Invalid redirect path")
+  }
+  if (!isOAuthAction(action)) {
+    throw new Error("Invalid action, must be 'signup', 'signin' or 'link'")
+  }
+  if (typeof origin !== "string") throw new Error("Invalid origin")
+
+  const nonce = randomBytes(32).toString("hex")
+  const payload: StatePayloadV2 = {
+    v: 2,
+    n: nonce,
+    p: path,
+    a: action,
+    o: origin,
+    e: Math.floor(nowMs / 1000) + STATE_TTL_SECONDS,
+  }
+  const json = JSON.stringify(payload)
+  const signature = sign(secret, V2_SIGNING_PREFIX + json)
+  return {
+    token: `${Buffer.from(json).toString("base64url")}:${signature}`,
+    nonce,
+  }
+}
+
+/**
+ * Creates a signed state token carrying the CSRF nonce, redirect path, action,
+ * origin and an expiry (STATE_TTL_SECONDS).
+ * Format: base64url(JSON {v:2, n, p, a, o, e}) ":" hex HMAC-SHA256.
  */
 export function createSignedStateToken(
   path: string,
@@ -102,38 +177,91 @@ export function createSignedStateToken(
   action: OAuthAction = "signin",
   origin: string = "",
 ): string {
-  if (!validateRedirectPath(path)) {
-    throw new Error("Invalid redirect path")
-  }
-  if (!isOAuthAction(action)) {
-    throw new Error("Invalid action, must be 'signup', 'signin' or 'link'")
-  }
+  return mintState(path, secret, action, origin).token
+}
 
-  const csrfToken = randomBytes(32).toString("hex")
-  const payload = `${csrfToken}:${path}:${action}:${origin}`
-  const hmac = createHmac("sha256", secret)
-  hmac.update(payload)
-  const signature = hmac.digest("hex")
-  const encodedPayload = Buffer.from(payload).toString("base64url")
-  return `${encodedPayload}:${signature}`
+type VerifiedState = {
+  csrfToken: string
+  path: string
+  action: OAuthAction
+  origin: string
+}
+
+function parseV2(
+  json: string,
+  signature: string,
+  secret: string,
+  nowMs: number,
+): VerifiedState | null {
+  if (!signatureMatches(signature, sign(secret, V2_SIGNING_PREFIX + json)))
+    return null
+  let payload: Partial<StatePayloadV2>
+  try {
+    payload = JSON.parse(json)
+  } catch {
+    return null
+  }
+  if (
+    !payload ||
+    payload.v !== 2 ||
+    typeof payload.n !== "string" ||
+    typeof payload.p !== "string" ||
+    typeof payload.o !== "string" ||
+    typeof payload.e !== "number" ||
+    !isOAuthAction(String(payload.a))
+  ) {
+    return null
+  }
+  if (nowMs / 1000 > payload.e) return null
+  if (!isStateRedirectPath(payload.p)) return null
+  return {
+    csrfToken: payload.n,
+    path: payload.p,
+    action: payload.a as OAuthAction,
+    origin: payload.o,
+  }
+}
+
+/** Pre-v2 tokens: base64url("csrf:path:action:origin") ":" HMAC(payload). */
+function parseLegacy(
+  payload: string,
+  signature: string,
+  secret: string,
+  nowMs: number,
+): VerifiedState | null {
+  if (nowMs > LEGACY_STATE_ACCEPTED_UNTIL) return null
+  if (!signatureMatches(signature, sign(secret, payload))) return null
+
+  const payloadParts = payload.split(":")
+  if (payloadParts.length < 2) return null
+  const csrfToken = payloadParts[0]
+  const path = payloadParts[1]
+  const action = payloadParts[2] || ""
+  // Origin may contain colons (https://example.com): rejoin the rest.
+  const origin = payloadParts.slice(3).join(":")
+  if (!validateRedirectPath(path)) return null
+  return {
+    csrfToken,
+    path,
+    action: isOAuthAction(action) ? action : "signin",
+    origin: origin || "",
+  }
 }
 
 /**
- * Verifies and extracts the redirect path, action, and origin from a signed state token
+ * Verifies and extracts the redirect path, action, and origin from a signed
+ * state token. Null if the signature is wrong, the state expired, or it is in
+ * the pre-v2 format and the post-deploy grace period is over.
  */
 export function verifySignedStateToken(
   signedToken: string,
   secret: string,
-): { csrfToken: string; path: string; action: OAuthAction; origin: string } | null {
-  if (!signedToken) {
-    return null
-  }
+  nowMs: number = Date.now(),
+): VerifiedState | null {
+  if (!signedToken) return null
 
   const parts = signedToken.split(":")
-  if (parts.length !== 2) {
-    return null
-  }
-
+  if (parts.length !== 2) return null
   const [encodedPayload, signature] = parts
 
   let payload: string
@@ -143,34 +271,7 @@ export function verifySignedStateToken(
     return null
   }
 
-  const hmac = createHmac("sha256", secret)
-  hmac.update(payload)
-  const expectedSignature = hmac.digest("hex")
-
-  if (
-    signature.length !== expectedSignature.length ||
-    !timingSafeEqual(Buffer.from(signature), Buffer.from(expectedSignature))
-  ) {
-    return null
-  }
-
-  const payloadParts = payload.split(":")
-  // Origin may contain colons (e.g. https://example.com), so limit split to 4
-  // and rejoin any remaining parts as the origin
-  if (payloadParts.length < 2) {
-    return null
-  }
-
-  const csrfToken = payloadParts[0]
-  const path = payloadParts[1]
-  const action = payloadParts[2] || ""
-  const origin = payloadParts.slice(3).join(":")
-
-  if (!validateRedirectPath(path)) {
-    return null
-  }
-
-  const validatedAction: OAuthAction = isOAuthAction(action) ? action : "signin"
-
-  return { csrfToken, path, action: validatedAction, origin: origin || "" }
+  return payload.startsWith("{")
+    ? parseV2(payload, signature, secret, nowMs)
+    : parseLegacy(payload, signature, secret, nowMs)
 }
