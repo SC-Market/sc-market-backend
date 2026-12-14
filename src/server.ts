@@ -152,6 +152,7 @@ import {
 } from "./api/util/allowed-origins.js"
 import { csrfProtection } from "./api/middleware/csrf.js"
 import { createSocketAllowRequest } from "./api/middleware/socket-origin.js"
+import { discordAppAuth } from "./api/middleware/discord-app-auth.js"
 import {
   duplicateAuthCookies,
   rejectDuplicateAuthCookies,
@@ -560,6 +561,8 @@ logger.info(`server up on port ${hostname()}:${backend_port}`)
 httpServer.listen(backend_port)
 
 const discord_app = express()
+// Shared secret from the bot (X-Discord-App-Secret = DISCORD_APP_SECRET).
+discord_app.use(discordAppAuth())
 discord_app.use(
   express.urlencoded({
     extended: true,
@@ -570,9 +573,11 @@ discord_app.use(express.json({ limit: "2.5mb" }))
 discord_app.use("/threads", threadRouter)
 discord_app.use("/channel-setups", channelSetupRouter)
 discord_app.use("/claim", claimRouter)
-// discord_app has no caller authentication: it trusts the discord_id in the
-// request body. It must therefore only be reachable by the bot, which shares
-// the container network namespace in Lightsail and calls http://localhost:8081.
+// discord_app trusts the discord_id in the request body. Callers prove they
+// are the bot with the DISCORD_APP_SECRET header (discord-app-auth.ts; not
+// enforced while the env var is unset), and it stays reachable only by the
+// bot, which shares the container network namespace in Lightsail and calls
+// http://localhost:8081.
 // Bind to loopback by default; DISCORD_APP_HOST exists only for setups where
 // the bot runs in a separate network namespace (e.g. docker-compose).
 const discord_app_host = env.DISCORD_APP_HOST || "127.0.0.1"
