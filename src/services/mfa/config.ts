@@ -9,9 +9,12 @@
  * MFA_ENC_KEYS is a JSON map {kid: base64(32 bytes)}; MFA_ENC_ACTIVE_KID
  * names the key new secrets are sealed with (optional when there is exactly
  * one key). Without a valid key nothing can be enrolled, so enforcement is
- * reported as "unconfigured" and admins keep their pre-MFA access rather than
- * being locked out of admin features they cannot unlock. That state is logged
- * as an error at startup.
+ * reported as "unconfigured", logged as an error and shown on /api/v2/health.
+ * In production that fails closed (mfaFailClosed): admin power and step-up
+ * actions are refused with MFA_NOT_CONFIGURED (503) until the key is fixed,
+ * so a lost or garbled MFA_ENC_KEYS can't silently turn admin MFA off. The
+ * rest of the site keeps working. Outside production admins keep their
+ * pre-MFA access.
  */
 
 import logger from "../../logger/logger.js"
@@ -106,12 +109,26 @@ export function getMfaEnforcement(): MfaEnforcement {
     if (loggedProblem !== result.reason) {
       loggedProblem = result.reason
       logger.error(
-        `[mfa] ADMIN_MFA_ENFORCE is on but ${result.reason}; admin MFA is NOT enforced until it is configured`,
+        process.env.NODE_ENV === "production"
+          ? `[mfa] ADMIN_MFA_ENFORCE is on but ${result.reason}; admin features and step-up actions are DISABLED until it is configured`
+          : `[mfa] ADMIN_MFA_ENFORCE is on but ${result.reason}; admin MFA is NOT enforced until it is configured`,
       )
     }
     return "unconfigured"
   }
   return "enforce"
+}
+
+/**
+ * Enforcement is requested but the keyring is missing or invalid, in
+ * production: admin power and step-up actions must be refused rather than
+ * allowed without MFA.
+ */
+export function mfaFailClosed(): boolean {
+  return (
+    getMfaEnforcement() === "unconfigured" &&
+    process.env.NODE_ENV === "production"
+  )
 }
 
 /** Windows (owner decision, admin-2fa-design.md section 11.7). */

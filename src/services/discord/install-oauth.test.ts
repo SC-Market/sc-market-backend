@@ -162,6 +162,27 @@ describe("install state", () => {
     expect(oauth.verifyInstallState(undefined, SECRET, NOW)).toBeNull()
   })
 
+  it("never signs with an empty SESSION_SECRET", () => {
+    expect(() =>
+      oauth.signInstallState(
+        { t: "user", u: USER, o: null, s: "settings_notifications" },
+        "",
+        NOW,
+      ),
+    ).toThrow()
+    expect(oauth.verifyInstallState(state().token, "", NOW)).toBeNull()
+    expect(
+      oauth.installConfig(
+        {
+          DISCORD_CLIENT_ID: "868709691469987860",
+          DISCORD_CLIENT_SECRET: "x",
+          SESSION_SECRET: "",
+        },
+        new URL("https://api.sc-market.space"),
+      ),
+    ).toBeNull()
+  })
+
   it("expires after 10 minutes", () => {
     const st = state()
     expect(

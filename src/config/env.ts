@@ -31,9 +31,12 @@ interface Environment {
   DISCORD_API_KEY?: string
   DISCORD_BOT_URL?: string
   DISCORD_PUBLIC_KEY?: string
-  // Interface the internal discord_app binds to. Defaults to 127.0.0.1; the
-  // app is unauthenticated, so only widen this inside a private network.
+  // Interface the internal discord_app binds to. Defaults to 127.0.0.1; only
+  // widen this inside a private network.
   DISCORD_APP_HOST?: string
+  // Shared secret the bot sends to discord_app as X-Discord-App-Secret.
+  // Unset: discord_app accepts every caller (and logs a warning).
+  DISCORD_APP_SECRET?: string
 
   // Database
   DATABASE_URL?: string

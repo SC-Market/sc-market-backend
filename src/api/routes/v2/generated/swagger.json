@@ -7240,12 +7240,22 @@
 					},
 					"timestamp": {
 						"type": "string"
+					},
+					"admin_mfa": {
+						"type": "string",
+						"enum": [
+							"enforce",
+							"off",
+							"unconfigured"
+						],
+						"description": "Admin MFA enforcement. \"unconfigured\" means ADMIN_MFA_ENFORCE is on but\nMFA_ENC_KEYS is missing or invalid: in production admin features and\nstep-up actions are then refused until the key is fixed."
 					}
 				},
 				"required": [
 					"status",
 					"version",
-					"timestamp"
+					"timestamp",
+					"admin_mfa"
 				],
 				"type": "object",
 				"additionalProperties": false
@@ -33868,6 +33878,7 @@
 						}
 					}
 				},
+				"description": "Browser sessions only (tsoa-auth SESSION_ONLY_PREFIXES). An account with\ntwo-factor authentication must also confirm with a code (step-up).",
 				"summary": "Request account deletion",
 				"tags": [
 					"Accounts V2"

@@ -106,7 +106,7 @@ describe("Discord OAuth state binding", () => {
     const payload = Buffer.from(state.split(":")[0], "base64url").toString(
       "utf-8",
     )
-    expect(payload.split(":")[0]).toBe(nonce)
+    expect(JSON.parse(payload).n).toBe(nonce)
     const raw = (res.headers["set-cookie"] as unknown as string[]).join(";")
     expect(raw).toMatch(/HttpOnly/i)
   })

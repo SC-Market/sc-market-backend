@@ -2494,6 +2494,7 @@ const models: TsoaRoute.Models = {
             "status": {"dataType":"string","required":true},
             "version": {"dataType":"string","required":true},
             "timestamp": {"dataType":"string","required":true},
+            "admin_mfa": {"dataType":"union","subSchemas":[{"dataType":"enum","enums":["enforce"]},{"dataType":"enum","enums":["off"]},{"dataType":"enum","enums":["unconfigured"]}],"required":true},
         },
         "additionalProperties": false,
     },

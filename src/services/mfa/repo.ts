@@ -192,10 +192,15 @@ export function knexMfaRepo(knex: () => Knex = getKnex): MfaRepo {
         const factors = await trx("user_mfa_factors").where({ user_id: userId }).del()
         await trx("user_mfa_recovery_codes").where({ user_id: userId }).del()
         await trx("accounts").where({ user_id: userId }).update({ mfa_changed_at: at })
+        // End live sessions (expires_at clamped: ended, not rotated; see
+        // api/util/jwt.ts), so their access tokens stop working too.
         const sessions = await trx("refresh_tokens")
           .where({ user_id: userId })
           .whereNull("revoked_at")
-          .update({ revoked_at: at })
+          .update({
+            revoked_at: at,
+            expires_at: trx.raw("LEAST(expires_at, ?)", [at]),
+          })
         // Legacy passport sessions (connect-pg-simple, sess is json).
         const legacy = await trx.raw(
           `DELETE FROM login_sessions WHERE sess -> 'passport' ->> 'user' = ?`,

@@ -1158,6 +1158,16 @@ export class ShopsV2Controller extends BaseController {
         .first("user_id")
       if (!targetUser) this.throwNotFound("User", body.target_id)
 
+      // A shop can't be given to someone else without their consent (it
+      // could pin a scam shop on a reputable user). Users take a shop
+      // themselves, e.g. out of an org they run; to hand a shop to another
+      // person, transfer it to an org they can accept it in.
+      if (targetUser.user_id !== userId && !this.isAdmin()) {
+        this.throwForbidden(
+          "You can only transfer a shop to yourself or to an org. To give it to someone else, transfer it to an org they manage.",
+        )
+      }
+
       newOwnerUserId = targetUser.user_id
     } else {
       this.throwValidationError("Invalid target_type", [

@@ -10,6 +10,7 @@ import express from "express"
 import { serializeMessage } from "../../api/routes/v1/chats/serializers.js"
 import { handleStatusUpdate } from "../../api/routes/v1/orders/helpers.js"
 import { userRelatedToOrder } from "../../api/routes/v1/orders/middleware.js"
+import { userRelatedToOffer } from "../../api/routes/v1/offers/helpers.js"
 import { serializeAssignedOrder } from "../../api/routes/v1/orders/serializers.js"
 import { has_permission } from "../../api/routes/v1/util/permissions.js"
 import { User } from "../../api/routes/v1/api-models.js"
@@ -135,10 +136,11 @@ threadRouter.get("/all", async (req, res) => {
 })
 
 threadRouter.post("/message", async (req, res) => {
+  // The bot also sends the author's display name (`name`); messages are now
+  // always attributed to the linked account.
   const {
     author_id,
     thread_id,
-    name,
     content,
   }: {
     author_id: string
@@ -147,45 +149,61 @@ threadRouter.post("/message", async (req, res) => {
     content: string
   } = req.body
 
-  let finalContent = content
-  let user = null
+  // Only a party to the order (or offer) may post into its chat: the thread
+  // can be visible to the whole server (forum posts), and every linked
+  // member could otherwise write as themselves into any order chat.
+  let user: User | null = null
   try {
     user = await profileDb.getUserByDiscordId(author_id)
-    if (!user) {
-      res.status(404).json({ error: "User not found" })
-      return
-    }
-  } catch (e) {
-    finalContent = `[${name}]: ${content}`
+  } catch {
+    user = null
+  }
+  if (!user) {
+    res.status(404).json({ error: "User not found" })
+    return
   }
 
   let chat
+  let related: boolean
 
   let order
   try {
     order = await orderDb.getOrder({ thread_id })
-    chat = await chatDb.getChat({ order_id: order.order_id })
-  } catch (e) {
+  } catch {
+    order = null
+  }
+  if (order) {
+    related = await userRelatedToOrder(order, user)
+    chat = related ? await chatDb.getChat({ order_id: order.order_id }) : null
+  } else {
     const [session] = await offerDb.getOfferSessions({ thread_id })
     if (!session) {
       res.json({ result: "Success" })
       return
     }
 
-    chat = await chatDb.getChat({ session_id: session.id })
+    related = await userRelatedToOffer(session, user)
+    chat = related ? await chatDb.getChat({ session_id: session.id }) : null
+  }
+
+  if (!related) {
+    res.status(403).json({ error: "Not a party to this order" })
+    return
+  }
+  if (!chat) {
+    res.status(404).json({ error: "Chat not found" })
+    return
   }
 
   const message = await chatDb.insertMessage({
-    author: user?.user_id || null,
+    author: user.user_id,
     chat_id: chat.chat_id,
-    content: finalContent,
+    content,
   })
 
   chatServer.emitMessage(await serializeMessage(message))
 
-  if (user) {
-    marketDb.upsertDailyActivity(user.user_id)
-  }
+  marketDb.upsertDailyActivity(user.user_id)
 
   res.json({ result: "Success" })
 })

@@ -32,6 +32,13 @@ export interface RequestAuth {
 
 const ADMIN_ONLY_SCOPES = new Set(["admin", "moderation:read", "moderation:write"])
 
+/** Whether a token's scopes include one that can carry admin power. */
+export function hasAdminOnlyScope(
+  scopes: readonly string[] | undefined,
+): boolean {
+  return (scopes || []).some((s) => ADMIN_ONLY_SCOPES.has(s))
+}
+
 function newerThan(mfaAtSeconds: number, changedAt: Date | null | undefined): boolean {
   return !changedAt || mfaAtSeconds * 1000 > changedAt.getTime()
 }
@@ -56,7 +63,7 @@ export function adminMfaSatisfied(
     const at = auth.tokenMfaAt
     return (
       !!at &&
-      (auth.tokenScopes || []).some((s) => ADMIN_ONLY_SCOPES.has(s)) &&
+      hasAdminOnlyScope(auth.tokenScopes) &&
       newerThan(at.getTime() / 1000, changedAt)
     )
   }

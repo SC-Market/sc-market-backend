@@ -1239,6 +1239,15 @@ export const delete_spectrum_id_roles_role_id_members_username: RequestHandler =
       return
     }
 
+    // Same rule as assigning: only a role below your own top role. Without
+    // it, officers of the same rank could strip each other's roles.
+    if (
+      !(await can_manage_role(contractor.contractor_id, role_id, user.user_id))
+    ) {
+      res.status(403).json(createErrorResponse({ message: "No permissions." }))
+      return
+    }
+
     if (role_id === contractor.owner_role) {
       res.status(403).json(
         createErrorResponse({

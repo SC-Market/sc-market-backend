@@ -18,7 +18,10 @@ import { ErrorCode } from "../routes/v1/util/error-codes.js"
 import * as contractorDb from "../routes/v1/contractors/database.js"
 import logger from "../../logger/logger.js"
 import { isKnownSiteRole, isSiteAdmin } from "../util/site-role.js"
-import { adminLockResponse } from "../util/site-admin-policy.js"
+import {
+  adminLockResponse,
+  adminLockStatus,
+} from "../util/site-admin-policy.js"
 import { getKnex } from "../../clients/database/knex-db.js"
 import {
   assertTokenMayUseOrg,
@@ -161,7 +164,7 @@ export async function adminAuthorized(
   }
   if (!isSiteAdmin(user)) {
     res
-      .status(403)
+      .status(adminLockStatus(req))
       .json(adminLockResponse(req) ?? createErrorResponse({ message: "Unauthorized" }))
     return
   }

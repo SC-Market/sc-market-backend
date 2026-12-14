@@ -152,6 +152,11 @@ import {
 } from "./api/util/allowed-origins.js"
 import { csrfProtection } from "./api/middleware/csrf.js"
 import { createSocketAllowRequest } from "./api/middleware/socket-origin.js"
+import { discordAppAuth } from "./api/middleware/discord-app-auth.js"
+import {
+  duplicateAuthCookies,
+  rejectDuplicateAuthCookies,
+} from "./api/middleware/duplicate-auth-cookies.js"
 import { customOriginGuard } from "./api/middleware/custom-origin.js"
 import { applySiteRolePolicy } from "./api/util/site-admin-policy.js"
 import { getMfaEnforcement } from "./services/mfa/config.js"
@@ -341,6 +346,11 @@ app.options("/api/v2/integrations/scmdb/ingest/*", cors({ origin: "https://scmdb
 app.post("/api/v2/integrations/scmdb/ingest/*", cors({ origin: "https://scmdb.net" }))
 
 app.use(cors(corsOptions))
+// Cookie tossing: refuse requests carrying an auth cookie name twice (a
+// sibling subdomain can plant parent-domain copies). After cors() so the
+// frontend can read the 400; before anything reads the cookies to
+// authenticate (populateUser, passport).
+app.use(rejectDuplicateAuthCookies)
 // CSRF: unsafe methods need an allowed Origin and a JSON body (see csrf.ts).
 // After cors() so a rejection still carries CORS headers for allowed origins
 // and the frontend can read the error.
@@ -388,11 +398,9 @@ app.use(requestContext)
 // Checks Bearer token, JWT cookie, then session (passport already ran).
 // This means @Security("loggedin") in TSOA controllers only needs to check req.user.
 import {
-  isJWTAuthEnabled,
-  getAccessTokenFromRequest,
-  verifyAccessToken,
-} from "./api/util/jwt.js"
-import { populateUser } from "./api/middleware/populate-user.js"
+  populateUser,
+  verifiedAccessCookie,
+} from "./api/middleware/populate-user.js"
 import { whiteLabelMembershipGate } from "./api/middleware/whitelabel-membership.js"
 
 app.use(populateUser)
@@ -495,33 +503,34 @@ function onlyForHandshake(middleware: RequestHandler): RequestHandler {
 }
 
 // WebSocket auth: try JWT cookie first, fall back to session
+io.engine.use(
+  onlyForHandshake((req: Request, _res: Response, next: NextFunction) => {
+    if (duplicateAuthCookies(req.headers.cookie).length === 0) return next()
+    next(new Error("Duplicate auth cookies"))
+  }),
+)
 io.engine.use(onlyForHandshake(cookieParser()))
 io.engine.use(onlyForHandshake(sessionMiddleware))
 io.engine.use(onlyForHandshake(passport.session()))
 io.engine.use(
   onlyForHandshake(async (req: Request, res: Response, next: NextFunction) => {
-    // Try JWT cookie auth first
-    if (isJWTAuthEnabled()) {
-      const accessToken = getAccessTokenFromRequest(req)
-      if (accessToken) {
-        const payload = verifyAccessToken(accessToken)
-        if (payload) {
-          try {
-            const user = await profileDb.getUser({ user_id: payload.sub })
-            if (user && !user.banned) {
-              req.user = user
-              req.auth = {
-                method: "jwt",
-                sid: payload.sid,
-                mfaAt: payload.mfa_at,
-                amr: payload.amr,
-              }
-              await applySiteRolePolicy(req)
-              return next()
-            }
-          } catch { /* fall through to session */ }
+    // Try JWT cookie auth first (refused once its session has ended)
+    const payload = await verifiedAccessCookie(req)
+    if (payload) {
+      try {
+        const user = await profileDb.getUser({ user_id: payload.sub })
+        if (user && !user.banned) {
+          req.user = user
+          req.auth = {
+            method: "jwt",
+            sid: payload.sid,
+            mfaAt: payload.mfa_at,
+            amr: payload.amr,
+          }
+          await applySiteRolePolicy(req)
+          return next()
         }
-      }
+      } catch { /* fall through to session */ }
     }
     // Fall back to session auth
     if (req.user) {
@@ -560,6 +569,8 @@ logger.info(`server up on port ${hostname()}:${backend_port}`)
 httpServer.listen(backend_port)
 
 const discord_app = express()
+// Shared secret from the bot (X-Discord-App-Secret = DISCORD_APP_SECRET).
+discord_app.use(discordAppAuth())
 discord_app.use(
   express.urlencoded({
     extended: true,
@@ -570,9 +581,11 @@ discord_app.use(express.json({ limit: "2.5mb" }))
 discord_app.use("/threads", threadRouter)
 discord_app.use("/channel-setups", channelSetupRouter)
 discord_app.use("/claim", claimRouter)
-// discord_app has no caller authentication: it trusts the discord_id in the
-// request body. It must therefore only be reachable by the bot, which shares
-// the container network namespace in Lightsail and calls http://localhost:8081.
+// discord_app trusts the discord_id in the request body. Callers prove they
+// are the bot with the DISCORD_APP_SECRET header (discord-app-auth.ts; not
+// enforced while the env var is unset), and it stays reachable only by the
+// bot, which shares the container network namespace in Lightsail and calls
+// http://localhost:8081.
 // Bind to loopback by default; DISCORD_APP_HOST exists only for setups where
 // the bot runs in a separate network namespace (e.g. docker-compose).
 const discord_app_host = env.DISCORD_APP_HOST || "127.0.0.1"

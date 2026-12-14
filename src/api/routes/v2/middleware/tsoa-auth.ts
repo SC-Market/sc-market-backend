@@ -31,8 +31,12 @@ type TokenCheckedRequest = Request & {
  *   (GET/POST debug/feature-flag, which the site uses for every user).
  * - public-api-tokens: public API token management (tokens can't mint or
  *   revoke tokens).
+ * - accounts: account deletion (schedule, cancel, status) and account
+ *   privacy settings. A leaked token must not be able to lock the owner out
+ *   by scheduling deletion.
  */
 const SESSION_ONLY_PREFIXES = [
+  "accounts",
   "auth/mfa",
   "admin/mfa",
   "admin/test-accounts",

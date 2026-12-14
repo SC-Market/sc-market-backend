@@ -16,6 +16,26 @@ import { ErrorCode } from "../util/error-codes.js"
 import { DBOrder, DBReview, OrderStatus } from "../../../../clients/database/db-models.js"
 import logger from "../../../../logger/logger.js"
 
+/**
+ * Whether `userId` is on the receiving side of the review: a customer's
+ * review is about the seller (the assigned user, or an org member who can
+ * manage the org's orders); a seller's ("contractor") review is about the
+ * customer.
+ */
+export async function receivedReview(
+  review: Pick<DBReview, "role">,
+  order: Pick<DBOrder, "customer_id" | "assigned_id" | "contractor_id">,
+  userId: string,
+): Promise<boolean> {
+  if (review.role === "contractor") return order.customer_id === userId
+  if (review.role !== "customer") return false
+  if (order.assigned_id && order.assigned_id === userId) return true
+  return (
+    !!order.contractor_id &&
+    (await has_permission(order.contractor_id, userId, "manage_orders"))
+  )
+}
+
 export async function requestReviewRevision(req: Request, res: Response) {
   const { order_id, review_id } = req.params
   const { message } = req.body
@@ -45,27 +65,23 @@ export async function requestReviewRevision(req: Request, res: Response) {
       has_message: !!message,
     })
 
-    // Get review and verify it exists
+    // Get review and verify it exists on this order (the review id alone
+    // could name any review on the site).
     const review = await orderDb.getOrderReview({ review_id })
-    if (!review) {
-      logger.warn("Review not found for revision request", { review_id })
+    if (!review || review.order_id !== order_id) {
+      logger.warn("Review not found for revision request", { review_id, order_id })
       return res
         .status(404)
         .json(createNotFoundErrorResponse("Review", review_id))
     }
 
-    // Verify user is the recipient of the review
     const order = await orderDb.getOrder({ order_id })
-    const isRecipient =
-      (review.role === "customer" && order.customer_id === user.user_id) ||
-      (review.role === "contractor" && order.assigned_id === user.user_id)
-
-    if (!isRecipient) {
+    if (!order || !(await receivedReview(review, order, user.user_id))) {
       logger.warn("User not authorized to request revision", {
         user_id: user.user_id,
         review_role: review.role,
-        order_customer_id: order.customer_id,
-        order_assigned_id: order.assigned_id,
+        order_customer_id: order?.customer_id,
+        order_assigned_id: order?.assigned_id,
       })
       return res
         .status(403)
@@ -91,9 +107,14 @@ export async function requestReviewRevision(req: Request, res: Response) {
     // Request revision
     const updatedReview = await orderDb.requestReviewRevision(
       review_id,
-      user.user_id,
+      order_id,
       message,
     )
+    if (!updatedReview) {
+      return res
+        .status(404)
+        .json(createNotFoundErrorResponse("Review", review_id))
+    }
 
     // Send notification to review author
     await notificationService.createOrderReviewRevisionNotification(

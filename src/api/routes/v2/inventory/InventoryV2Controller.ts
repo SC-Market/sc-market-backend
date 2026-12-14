@@ -276,6 +276,13 @@ export class InventoryV2Controller extends BaseController {
 
     const lot = await knex("listing_item_lots").where({ lot_id: lotId, owner_id: userId }).first()
     if (!lot) throw this.throwNotFound("Inventory lot", lotId)
+    await this.assertMayPullFromListing(knex, lot, userId)
+    // Units held for open orders must stay on the listing they were sold from.
+    if ((await activeAllocatedByLot(knex, [lotId])).get(lotId)) {
+      throw this.throwValidationError("Cannot unlist a lot allocated to pending orders", [
+        { field: "lot_id", message: "Lot has pending order allocations" },
+      ])
+    }
 
     await knex("listing_item_lots").where({ lot_id: lotId }).update({
       listing_id: null,
@@ -307,6 +314,7 @@ export class InventoryV2Controller extends BaseController {
 
     const lot = await knex("listing_item_lots").where({ lot_id: lotId, owner_id: userId }).first()
     if (!lot) throw this.throwNotFound("Inventory lot", lotId)
+    await this.assertMayPullFromListing(knex, lot, userId)
     // Units held for open orders would have nowhere to go back to.
     if ((await activeAllocatedByLot(knex, [lotId])).get(lotId)) {
       throw this.throwValidationError("Cannot delete lot allocated to pending orders", [
@@ -316,6 +324,28 @@ export class InventoryV2Controller extends BaseController {
 
     await knex("listing_item_lots").where({ lot_id: lotId }).delete()
     auditService.log({ entity_type: "inventory_lot", entity_id: lotId, action: "deleted", actor_id: userId })
+  }
+
+  /**
+   * A lot listed on a listing is part of that shop's stock: taking it off
+   * (unlist, delete) also needs stock rights on the listing's shop, so a
+   * member who left or was removed from the org can't pull their lots out of
+   * the org's live listing.
+   */
+  private async assertMayPullFromListing(
+    knex: ReturnType<typeof getKnex>,
+    lot: { listing_id: string | null },
+    userId: string,
+  ): Promise<void> {
+    if (!lot.listing_id) return
+    const listing = await knex("listings").where({ listing_id: lot.listing_id }).first("shop_id")
+    if (!listing) return
+    const { canModifyListingStock } = await import("../util/listing-permissions.js")
+    if (!(await canModifyListingStock({ shop_id: listing.shop_id }, userId))) {
+      throw this.throwForbidden(
+        "This stock is listed on a shop you can no longer manage. Ask the shop's managers to unlist it.",
+      )
+    }
   }
 
   private async fetchLotDetail(knex: ReturnType<typeof getKnex>, lotId: string): Promise<InventoryLotDetail> {
