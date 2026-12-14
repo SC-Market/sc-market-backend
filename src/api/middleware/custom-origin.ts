@@ -17,6 +17,17 @@
  * (server-to-server, same-origin navigations without Referer) are not custom.
  * The storefront (browse, cart/checkout, offers, orders, chats, notifications,
  * the visitor's own profile and settings) is not on the list.
+ *
+ * Why a denylist and not an allowlist (2026-12): the white-label frontend
+ * serves almost every page on the org's host (features/storefront/
+ * whiteLabelRoutes.ts in the frontend hands off only the SC Market-wide
+ * pages, messages and notifications), including the visitor's settings and
+ * the org's management pages, so an allowlist would break pages that host
+ * serves today. Org-level destructive actions (archive, shop delete,
+ * members, invites, leave, Discord settings) are denied here instead; the
+ * real fix is host-scoped sessions (docs/scoped-whitelabel-sessions.md, not
+ * implemented). Socket.IO from a custom origin has its own rule
+ * (clients/messaging/socket-scope.ts).
  */
 
 import type { NextFunction, Request, Response } from "express"
@@ -96,6 +107,51 @@ export const CUSTOM_ORIGIN_DENYLIST: readonly SensitiveRoute[] = [
     pattern:
       /^\/api\/v2\/integrations\/scmdb\/(?:status|connect|regenerate|disconnect)$/i,
     why: "integration credentials",
+  },
+  // Org-level actions that a storefront visitor's session must not be used
+  // for (security review 2026-12, F-SF2). The org's own management pages
+  // still work on sc-market.space.
+  {
+    // DELETE /contractors/:sid archives the org.
+    pattern: new RegExp(`${V1}/contractors/[^/]+/?$`, "i"),
+    methods: ["DELETE"],
+    why: "org archive",
+  },
+  {
+    // DELETE /api/v2/shops/{id} deletes the shop.
+    pattern: /^\/api\/v2\/shops\/[^/]+\/?$/i,
+    methods: ["DELETE"],
+    why: "shop delete",
+  },
+  {
+    // Invite (POST) and kick (DELETE); reading the member list stays open.
+    pattern: new RegExp(`${V1}/contractors/[^/]+/members(?:/|$)`, "i"),
+    methods: ["POST", "PUT", "PATCH", "DELETE"],
+    why: "org member invite and kick",
+  },
+  {
+    // Invite links: create, list, delete. (An invitee accepting one is
+    // /contractors/invites/:id, not matched.)
+    pattern: new RegExp(`${V1}/contractors/[^/]+/invites(?:/|$)`, "i"),
+    why: "org invite links",
+  },
+  {
+    pattern: new RegExp(`${V1}/contractors/[^/]+/leave/?$`, "i"),
+    why: "leaving an org",
+  },
+  {
+    // Reads stay open so the settings pages render.
+    pattern: new RegExp(
+      `${V1}/(?:profile|contractors/[^/]+)/settings/discord(?:/|$)`,
+      "i",
+    ),
+    methods: ["POST", "PUT", "PATCH", "DELETE"],
+    why: "profile and org Discord settings",
+  },
+  {
+    pattern: /^\/api\/v2\/discord\/linked-servers(?:\/|$)/i,
+    methods: ["POST", "PUT", "PATCH", "DELETE"],
+    why: "Discord linked servers",
   },
 ]
 

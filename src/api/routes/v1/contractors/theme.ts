@@ -19,92 +19,15 @@ import { User } from "../api-models.js"
 import { DBOrgTheme } from "../../../../clients/database/db-models.js"
 import { requireBrandingUnlocked } from "./premium-gate.js"
 import { auditLogService } from "../../../../services/audit-log/audit-log.service.js"
+import logger from "../../../../logger/logger.js"
+import {
+  sanitizeStoredThemeData,
+  validateThemeData,
+} from "./theme-validation.js"
 
 const knex = () => getKnex()
 
 export const contractorThemeRouter = express.Router({ mergeParams: true })
-
-// Allowed top-level keys in each mode's ThemeOptions
-const ALLOWED_THEME_KEYS = new Set([
-  "palette",
-  "navKind",
-  "borderRadius",
-  "borderRadiusUnit",
-  "components",
-])
-
-// Allowed palette sub-keys
-const ALLOWED_PALETTE_KEYS = new Set([
-  "mode",
-  "primary",
-  "secondary",
-  "background",
-  "text",
-  "common",
-  "outline",
-  "action",
-])
-
-function validateThemeData(
-  data: unknown,
-): { light: Record<string, any>; dark: Record<string, any> } | string {
-  if (!data || typeof data !== "object") return "theme_data must be an object"
-  const obj = data as Record<string, any>
-  if (!obj.light || typeof obj.light !== "object")
-    return "theme_data.light is required"
-  if (!obj.dark || typeof obj.dark !== "object")
-    return "theme_data.dark is required"
-
-  for (const mode of ["light", "dark"] as const) {
-    const modeData = obj[mode] as Record<string, any>
-    for (const key of Object.keys(modeData)) {
-      if (!ALLOWED_THEME_KEYS.has(key))
-        return `Invalid key in theme_data.${mode}: ${key}`
-    }
-    if (modeData.palette && typeof modeData.palette === "object") {
-      for (const key of Object.keys(modeData.palette)) {
-        if (!ALLOWED_PALETTE_KEYS.has(key))
-          return `Invalid palette key in theme_data.${mode}: ${key}`
-      }
-    }
-    // Validate components — only allow MuiPaper and MuiCard defaultProps
-    if (modeData.components && typeof modeData.components === "object") {
-      for (const comp of Object.keys(modeData.components)) {
-        if (comp !== "MuiPaper" && comp !== "MuiCard")
-          return `Invalid component override in theme_data.${mode}: ${comp}`
-        const compData = modeData.components[comp]
-        if (compData && typeof compData === "object") {
-          for (const prop of Object.keys(compData)) {
-            if (prop !== "defaultProps")
-              return `Only defaultProps allowed for ${comp} in theme_data.${mode}`
-          }
-        }
-      }
-    }
-  }
-
-  // Scrim colors are not org-theme–customizable; drop if a client sent them.
-  return stripNonEditableBackgroundTokensFromThemeData({
-    light: obj.light,
-    dark: obj.dark,
-  })
-}
-
-function stripNonEditableBackgroundTokensFromThemeData(data: {
-  light: Record<string, any>
-  dark: Record<string, any>
-}): { light: Record<string, any>; dark: Record<string, any> } {
-  const light = structuredClone(data.light) as Record<string, any>
-  const dark = structuredClone(data.dark) as Record<string, any>
-  for (const modeData of [light, dark]) {
-    const bg = modeData.palette?.background
-    if (bg && typeof bg === "object") {
-      delete (bg as Record<string, unknown>).overlay
-      delete (bg as Record<string, unknown>).overlayDark
-    }
-  }
-  return { light, dark }
-}
 
 // GET /:spectrum_id/theme — public, returns org theme
 contractorThemeRouter.get("/", valid_contractor, readRateLimit, async (req, res) => {
@@ -119,9 +42,19 @@ contractorThemeRouter.get("/", valid_contractor, readRateLimit, async (req, res)
       return
     }
 
+    // Rows saved before strict validation may carry props or CSS: serve only
+    // the parts that pass it.
+    const { theme: themeData, dropped } = sanitizeStoredThemeData(theme.theme_data)
+    if (dropped > 0) {
+      logger.warn("[theme] dropped invalid parts of a stored org theme", {
+        contractor_id: contractor.contractor_id,
+        dropped,
+      })
+    }
+
     res.json(
       createResponse({
-        theme_data: theme.theme_data,
+        theme_data: themeData,
         favicon_url: theme.favicon_url,
         updated_at: theme.updated_at,
       }),

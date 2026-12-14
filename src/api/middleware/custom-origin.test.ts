@@ -81,6 +81,20 @@ describe("customOriginGuard (sensitive-route denylist)", () => {
     ["GET", "/api/contractors/ORG/webhooks"],
     ["POST", "/api/v2/integrations/scmdb/regenerate"],
     ["POST", "/api/v2/auth/mfa/verify"],
+    // Org-level actions (security review 2026-12, F-SF2)
+    ["DELETE", "/api/v1/contractors/ORG"],
+    ["DELETE", "/api/contractors/ORG/"],
+    ["DELETE", "/api/v2/shops/abc"],
+    ["POST", "/api/contractors/ORG/members"],
+    ["DELETE", "/api/v1/contractors/ORG/members/bob"],
+    ["POST", "/api/contractors/ORG/invites"],
+    ["GET", "/api/contractors/ORG/invites"],
+    ["DELETE", "/api/v1/contractors/ORG/invites/abc"],
+    ["POST", "/api/contractors/ORG/leave"],
+    ["POST", "/api/v1/profile/settings/discord/use_official"],
+    ["POST", "/api/contractors/ORG/settings/discord/use_official"],
+    ["PUT", "/api/v2/discord/linked-servers/123"],
+    ["DELETE", "/api/v2/discord/linked-servers/123"],
   ])("blocks %s %s from a custom domain", async (method, path) => {
     const res = await request(guarded())
       [method.toLowerCase() as "get"](path)
@@ -125,6 +139,13 @@ describe("customOriginGuard (sensitive-route denylist)", () => {
     ["POST", "/logout"],
     ["GET", "/api/contractors/ORG"],
     ["GET", "/api/push/subscribe"],
+    ["GET", "/api/contractors/ORG/members"],
+    ["GET", "/api/contractors/invites/abc"],
+    ["POST", "/api/contractors/invites/abc/accept"],
+    ["GET", "/api/profile/settings/discord"],
+    ["GET", "/api/contractors/ORG/settings/discord"],
+    ["PUT", "/api/v2/shops/abc"],
+    ["GET", "/api/v2/discord/linked-servers"],
   ])("does not block storefront route %s %s", async (method, path) => {
     const res = await request(guarded())
       [method.toLowerCase() as "get"](path)

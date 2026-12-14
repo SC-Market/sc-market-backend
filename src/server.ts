@@ -147,8 +147,8 @@ const discord_backend_url = new URL(env.DISCORD_BACKEND_URL)
 const discord_bot_url = new URL(env.DISCORD_BOT_URL || "http://localhost:8081")
 
 import {
-  isOriginAllowed,
   isOriginAllowedAsync,
+  logPremiumHostsConfig,
 } from "./api/util/allowed-origins.js"
 import { csrfProtection } from "./api/middleware/csrf.js"
 import { createSocketAllowRequest } from "./api/middleware/socket-origin.js"
@@ -461,12 +461,17 @@ const io = new Server(httpServer, {
   }),
   cors: {
     credentials: true,
+    // Async, like allowRequest: a stale custom-domain cache is refreshed
+    // first, so a revoked host is not judged against the old list.
     origin: (origin, callback) => {
-      if (!origin || isOriginAllowed(origin)) {
+      if (!origin) {
         callback(null, true)
-      } else {
-        callback(null, false)
+        return
       }
+      isOriginAllowedAsync(origin).then(
+        (allowed) => callback(null, allowed),
+        () => callback(null, false),
+      )
     },
   },
 })
@@ -538,6 +543,9 @@ attributeDefinitionCache.warmUp().catch((error) => {
 
 // Admin MFA enforcement state (logs an error if on but not configured).
 logger.info(`Admin MFA enforcement: ${getMfaEnforcement()}`)
+
+// PREMIUM_HOSTS: warn about credentialed origins outside sc-market.space.
+logPremiumHostsConfig((message, meta) => logger.warn(message, meta))
 
 // Staff storefront enquiry alerts: warn once per unset channel.
 import { logStaffAlertConfig } from "./services/storefront/staff-alerts.js"

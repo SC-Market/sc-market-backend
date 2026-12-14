@@ -1,3 +1,5 @@
+> **Not implemented (2026-12):** sessions are not host-scoped; custom origins are limited by `src/api/middleware/custom-origin.ts` (route denylist, site-admin role masked) and Socket.IO by `src/clients/messaging/socket-scope.ts`. There are no `scmarket.wl.*` cookies, no `origin`/`org_id` JWT claims and no `enforceOriginScope`. This page is the plan, not the current design. See `docs/storefront-grants.md` for what exists.
+
 # Scoped White-Label Sessions — Implementation Plan
 
 ## Problem Statement
