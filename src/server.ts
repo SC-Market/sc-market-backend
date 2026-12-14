@@ -388,11 +388,9 @@ app.use(requestContext)
 // Checks Bearer token, JWT cookie, then session (passport already ran).
 // This means @Security("loggedin") in TSOA controllers only needs to check req.user.
 import {
-  isJWTAuthEnabled,
-  getAccessTokenFromRequest,
-  verifyAccessToken,
-} from "./api/util/jwt.js"
-import { populateUser } from "./api/middleware/populate-user.js"
+  populateUser,
+  verifiedAccessCookie,
+} from "./api/middleware/populate-user.js"
 import { whiteLabelMembershipGate } from "./api/middleware/whitelabel-membership.js"
 
 app.use(populateUser)
@@ -495,28 +493,23 @@ io.engine.use(onlyForHandshake(sessionMiddleware))
 io.engine.use(onlyForHandshake(passport.session()))
 io.engine.use(
   onlyForHandshake(async (req: Request, res: Response, next: NextFunction) => {
-    // Try JWT cookie auth first
-    if (isJWTAuthEnabled()) {
-      const accessToken = getAccessTokenFromRequest(req)
-      if (accessToken) {
-        const payload = verifyAccessToken(accessToken)
-        if (payload) {
-          try {
-            const user = await profileDb.getUser({ user_id: payload.sub })
-            if (user && !user.banned) {
-              req.user = user
-              req.auth = {
-                method: "jwt",
-                sid: payload.sid,
-                mfaAt: payload.mfa_at,
-                amr: payload.amr,
-              }
-              await applySiteRolePolicy(req)
-              return next()
-            }
-          } catch { /* fall through to session */ }
+    // Try JWT cookie auth first (refused once its session has ended)
+    const payload = await verifiedAccessCookie(req)
+    if (payload) {
+      try {
+        const user = await profileDb.getUser({ user_id: payload.sub })
+        if (user && !user.banned) {
+          req.user = user
+          req.auth = {
+            method: "jwt",
+            sid: payload.sid,
+            mfaAt: payload.mfa_at,
+            amr: payload.amr,
+          }
+          await applySiteRolePolicy(req)
+          return next()
         }
-      }
+      } catch { /* fall through to session */ }
     }
     // Fall back to session auth
     if (req.user) {

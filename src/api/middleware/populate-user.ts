@@ -20,6 +20,8 @@ import {
   isJWTAuthEnabled,
   getAccessTokenFromRequest,
   verifyAccessToken,
+  isSessionLive,
+  type JWTPayload,
 } from "../util/jwt.js"
 import logger from "../../logger/logger.js"
 import { applySiteRolePolicy } from "../util/site-admin-policy.js"
@@ -41,11 +43,30 @@ export async function populateUser(
   runInRequestContext(req, res, next)
 }
 
-/** MFA claims of a valid JWT access cookie, if it belongs to `userId`. */
-export function jwtAuthFor(req: Request, userId: string): RequestAuth | null {
+/**
+ * The valid JWT access cookie's claims, or null. An access token whose
+ * session (sid) has ended (logout, revoked from the sessions list, token
+ * reuse) is refused, within jwt.ts SESSION_LIVENESS_TTL_MS.
+ */
+export async function verifiedAccessCookie(
+  req: Request,
+): Promise<JWTPayload | null> {
   if (!isJWTAuthEnabled()) return null
   const accessToken = getAccessTokenFromRequest(req)
   const payload = accessToken ? verifyAccessToken(accessToken) : null
+  if (!payload) return null
+  if (payload.sid !== undefined && !(await isSessionLive(payload.sid))) {
+    return null
+  }
+  return payload
+}
+
+/** MFA claims of a valid JWT access cookie, if it belongs to `userId`. */
+export async function jwtAuthFor(
+  req: Request,
+  userId: string,
+): Promise<RequestAuth | null> {
+  const payload = await verifiedAccessCookie(req)
   if (!payload || payload.sub !== userId) return null
   return { method: "jwt", sid: payload.sid, mfaAt: payload.mfa_at, amr: payload.amr }
 }
@@ -55,7 +76,9 @@ async function resolveUser(req: Request, res: Response): Promise<void> {
   // sessions carry no MFA; a JWT cookie for the same user (set by every login
   // since JWT auth shipped) supplies the session's MFA claims.
   if (req.user) {
-    req.auth = jwtAuthFor(req, req.user.user_id) ?? { method: "session" }
+    req.auth = (await jwtAuthFor(req, req.user.user_id)) ?? {
+      method: "session",
+    }
     return
   }
 
@@ -109,26 +132,21 @@ async function resolveUser(req: Request, res: Response): Promise<void> {
     }
 
     // 3. JWT cookie
-    if (!req.user && isJWTAuthEnabled()) {
-      const accessToken = getAccessTokenFromRequest(req)
-      if (accessToken) {
-        const payload = verifyAccessToken(accessToken)
-        if (payload) {
-          try {
-            const user = await profileDb.getUser({ user_id: payload.sub })
-            if (user && !user.banned && !user.is_tombstone) {
-              req.user = user
-              req.auth = {
-                method: "jwt",
-                sid: payload.sid,
-                mfaAt: payload.mfa_at,
-                amr: payload.amr,
-              }
-            }
-          } catch {
-            // user not found — continue unauthenticated
+    const payload = req.user ? null : await verifiedAccessCookie(req)
+    if (payload) {
+      try {
+        const user = await profileDb.getUser({ user_id: payload.sub })
+        if (user && !user.banned && !user.is_tombstone) {
+          req.user = user
+          req.auth = {
+            method: "jwt",
+            sid: payload.sid,
+            mfaAt: payload.mfa_at,
+            amr: payload.amr,
           }
         }
+      } catch {
+        // user not found — continue unauthenticated
       }
     }
   } catch (err) {

@@ -7,14 +7,26 @@
  * Cookie layout:
  *   scmarket.access  — short-lived JWT (15 min), sent on all requests
  *   scmarket.refresh — opaque token (60 days), sent only to /api/auth/*
+ *
+ * Refresh-token rows end in one of two ways, told apart by expires_at:
+ *   - rotated: revoked_at is set and expires_at stays in the future. The
+ *     session lives on in the successor row; presenting the old token again
+ *     after the 10 s grace window is token reuse (rotateRefreshToken).
+ *   - ended (logout, session revoked, reuse detected, MFA reset):
+ *     revoked_at is set and expires_at is clamped to that time
+ *     (endSessionColumns). Access tokens whose sid names an ended (or
+ *     deleted) row stop working within SESSION_LIVENESS_TTL_MS
+ *     (isSessionLive).
  */
 
 import jwt from "jsonwebtoken"
 import crypto from "node:crypto"
 import { Response, Request } from "express"
 import { env } from "../../config/env.js"
+import type { Knex } from "knex"
 import { getKnex } from "../../clients/database/knex-db.js"
 import type { SiteRole } from "./site-role.js"
+import logger from "../../logger/logger.js"
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -64,6 +76,9 @@ const JWT_SECRET = () => env.JWT_SECRET || env.SESSION_SECRET!
 const ACCESS_TOKEN_EXPIRY = "15m"
 const REFRESH_TOKEN_EXPIRY_MS = 60 * 24 * 60 * 60 * 1000 // 60 days
 const CLOCK_TOLERANCE_SECONDS = 30
+const JWT_ALGORITHM = "HS256" as const
+/** A rotated refresh token may come back this long after rotation (retries). */
+const REFRESH_REUSE_GRACE_MS = 10_000
 
 function isProduction(): boolean {
   return env.NODE_ENV === "production"
@@ -85,7 +100,7 @@ export function generateAccessToken(
       ...(session?.mfaAt && session.amr && { amr: session.amr }),
     },
     JWT_SECRET(),
-    { expiresIn: ACCESS_TOKEN_EXPIRY },
+    { expiresIn: ACCESS_TOKEN_EXPIRY, algorithm: JWT_ALGORITHM },
   )
 }
 
@@ -93,6 +108,7 @@ export function verifyAccessToken(token: string): JWTPayload | null {
   try {
     const payload = jwt.verify(token, JWT_SECRET(), {
       clockTolerance: CLOCK_TOLERANCE_SECONDS,
+      algorithms: [JWT_ALGORITHM],
     }) as JWTPayload
     if (payload.sid !== undefined && typeof payload.sid !== "string") return null
     if (payload.mfa_at !== undefined && typeof payload.mfa_at !== "number") return null
@@ -149,11 +165,21 @@ export async function validateRefreshToken(
   return record || null
 }
 
+/**
+ * Columns that end a session: revoked now, and expires_at clamped so the row
+ * reads as ended rather than rotated (see the file header).
+ */
+export function endSessionColumns(knex: Knex, at: Date = new Date()) {
+  return { revoked_at: at, expires_at: knex.raw("LEAST(expires_at, ?)", [at]) }
+}
+
 export async function revokeRefreshToken(rawToken: string): Promise<void> {
   const knex = getKnex()
-  await knex("refresh_tokens")
+  const rows: { token_id: string }[] = await knex("refresh_tokens")
     .where({ token_hash: hashToken(rawToken) })
-    .update({ revoked_at: new Date() })
+    .update(endSessionColumns(knex))
+    .returning(["token_id"])
+  rows.forEach((r) => forgetSessionLiveness(r.token_id))
 }
 
 /**
@@ -186,16 +212,32 @@ export async function rotateRefreshToken(
     .update({ revoked_at: new Date() })
     .returning(["user_id", "mfa_at", "amr"])
 
-  // Grace period: if token was revoked in the last 10s (client retried after network hiccup),
-  // allow it and just return the existing session
   if (!updated || updated.length === 0) {
-    const recent = await knex("refresh_tokens")
+    const prior = await knex("refresh_tokens")
       .where({ token_hash: oldHash })
-      .where("revoked_at", ">", new Date(Date.now() - 10_000))
+      .whereNotNull("revoked_at")
       .where("expires_at", ">", new Date())
       .first()
-    if (recent) {
-      updated = [{ user_id: recent.user_id, mfa_at: recent.mfa_at, amr: recent.amr }]
+    if (prior) {
+      const revokedAgoMs = Date.now() - new Date(prior.revoked_at).getTime()
+      if (revokedAgoMs <= REFRESH_REUSE_GRACE_MS) {
+        // Grace period: the client retried after a network hiccup; continue
+        // the session.
+        updated = [
+          { user_id: prior.user_id, mfa_at: prior.mfa_at, amr: prior.amr },
+        ]
+      } else {
+        // A token rotated away earlier came back: someone holds a copy of an
+        // old refresh token. End every session of the user so whichever side
+        // is the thief loses it (the owner logs in again).
+        const ended = await revokeAllUserRefreshTokens(prior.user_id)
+        logger.warn("[auth] refresh token reuse detected; ended all sessions", {
+          user_id: prior.user_id,
+          token_id: prior.token_id,
+          sessions_ended: ended,
+        })
+        return null
+      }
     }
   }
 
@@ -238,12 +280,24 @@ export async function elevateRefreshSession(
   return updated > 0
 }
 
+/**
+ * End every session of the user: live rows, and rotated rows too, so an old
+ * copy of a rotated token can't trigger reuse detection again later.
+ * Returns how many rows were ended (rotated rows included).
+ */
 export async function revokeAllUserRefreshTokens(userId: string): Promise<number> {
   const knex = getKnex()
-  return knex("refresh_tokens")
+  const now = new Date()
+  const rows: { token_id: string }[] = await knex("refresh_tokens")
     .where({ user_id: userId })
-    .whereNull("revoked_at")
-    .update({ revoked_at: new Date() })
+    .where("expires_at", ">", now)
+    .update({
+      revoked_at: knex.raw("COALESCE(revoked_at, ?)", [now]),
+      expires_at: now,
+    })
+    .returning(["token_id"])
+  rows.forEach((r) => forgetSessionLiveness(r.token_id))
+  return rows.length
 }
 
 export async function getUserSessions(userId: string): Promise<RefreshTokenRecord[]> {
@@ -263,8 +317,55 @@ export async function revokeSessionById(
   const updated = await knex("refresh_tokens")
     .where({ token_id: tokenId, user_id: userId })
     .whereNull("revoked_at")
-    .update({ revoked_at: new Date() })
+    .update(endSessionColumns(knex))
+  forgetSessionLiveness(tokenId)
   return updated > 0
+}
+
+// ── Session liveness (access tokens of ended sessions) ────────────────────
+
+/** How long a liveness answer is reused before asking the DB again. */
+export const SESSION_LIVENESS_TTL_MS = 30_000
+const LIVENESS_CACHE_MAX = 20_000
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const livenessCache = new Map<string, { live: boolean; at: number }>()
+
+export function forgetSessionLiveness(sid: string): void {
+  livenessCache.delete(sid)
+}
+
+export function clearSessionLivenessCache(): void {
+  livenessCache.clear()
+}
+
+/**
+ * Whether the session (refresh_tokens row) an access token's `sid` names is
+ * still going: the row exists and has not ended (expires_at in the future;
+ * rotated rows count as live, their session continues in the successor).
+ * Answers are cached for SESSION_LIVENESS_TTL_MS per process; revocations in
+ * this process drop their entry at once. On a DB error the session is
+ * treated as live (the request would fail on the DB anyway).
+ */
+export async function isSessionLive(
+  sid: string,
+  nowMs = Date.now(),
+): Promise<boolean> {
+  if (!UUID_RE.test(sid)) return false
+  const cached = livenessCache.get(sid)
+  if (cached && nowMs - cached.at < SESSION_LIVENESS_TTL_MS) return cached.live
+  try {
+    const row = await getKnex()("refresh_tokens")
+      .where({ token_id: sid })
+      .first<{ expires_at: Date } | undefined>("expires_at")
+    const live = !!row && new Date(row.expires_at).getTime() > nowMs
+    if (livenessCache.size >= LIVENESS_CACHE_MAX) livenessCache.clear()
+    livenessCache.set(sid, { live, at: nowMs })
+    return live
+  } catch (error) {
+    logger.error("[auth] session liveness check failed", { error })
+    return true
+  }
 }
 
 // ── Cookies ────────────────────────────────────────────────────────────────
