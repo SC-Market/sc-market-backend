@@ -18,6 +18,10 @@
 
 import { env } from "../../config/env.js"
 import type { DBOrgPremiumTier } from "../../clients/database/db-models.js"
+import {
+  STOREFRONT_ZONE,
+  checkSubdomain,
+} from "../../services/storefront/subdomain.js"
 
 const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]"])
 
@@ -148,40 +152,64 @@ export async function isOriginAllowedAsync(origin: string): Promise<boolean> {
   return getCustomDomainCache().includes(origin)
 }
 
-const HOSTNAME_RE =
-  /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/
-const IPV4_RE = /^\d{1,3}(\.\d{1,3}){3}$/
-
 /**
- * Validate and normalize a shop custom domain before it is stored (and so
- * becomes a credentialed CORS origin). Lower-cases it and rejects anything
- * that is not a public multi-label hostname: IPs, localhost, single labels,
- * and the main site's own hosts (frontend, www, API).
+ * Validate and normalize a storefront custom domain before it is stored (and
+ * so becomes a credentialed CORS origin). Until sessions are scoped per host
+ * (docs/scoped-whitelabel-sessions.md, not implemented), a credentialed
+ * origin must be one whose frontend we serve, so only
+ * `<label>.sc-market.space` is accepted, with the storefront subdomain rules
+ * (one DNS label, not reserved: services/storefront/subdomain.ts). External
+ * domains an org controls are refused (security review 2026-12, F-SF3).
  */
 export function normalizeCustomDomain(
   input: string,
 ): { ok: true; domain: string } | { ok: false; reason: string } {
   const domain = input.trim().toLowerCase().replace(/\.$/, "")
-  if (domain.length === 0 || domain.length > 253) {
-    return { ok: false, reason: "Invalid domain format" }
+  const suffix = `.${STOREFRONT_ZONE}`
+  if (!domain.endsWith(suffix) || domain.length === suffix.length) {
+    return {
+      ok: false,
+      reason: `Only storefront subdomains (<name>.${STOREFRONT_ZONE}) can be granted`,
+    }
   }
-  if (IPV4_RE.test(domain)) {
-    return { ok: false, reason: "IP addresses are not allowed" }
+  const label = domain.slice(0, -suffix.length)
+  if (label.includes(".")) {
+    return {
+      ok: false,
+      reason: `A storefront host is one label under ${STOREFRONT_ZONE} (<name>.${STOREFRONT_ZONE})`,
+    }
   }
-  if (!HOSTNAME_RE.test(domain)) {
-    return { ok: false, reason: "Invalid domain format" }
+  const checked = checkSubdomain(label)
+  if (!checked.ok) return checked
+  return { ok: true, domain: `${checked.subdomain}${suffix}` }
+}
+
+/**
+ * PREMIUM_HOSTS entries outside the storefront zone: credentialed origins
+ * whose frontend we may not serve. Staff-controlled (env), so only warned
+ * about at startup (logPremiumHostsConfig).
+ */
+export function premiumHostsOutsideZone(
+  premiumHosts: string | undefined,
+): string[] {
+  return (premiumHosts || "")
+    .split(",")
+    .map((h) => h.trim().toLowerCase())
+    .filter(
+      (h) =>
+        h !== "" && h !== STOREFRONT_ZONE && !h.endsWith(`.${STOREFRONT_ZONE}`),
+    )
+}
+
+/** Warn once at startup when PREMIUM_HOSTS lists a host not under sc-market.space. */
+export function logPremiumHostsConfig(
+  warn: (message: string, meta: Record<string, unknown>) => void,
+): void {
+  const outside = premiumHostsOutsideZone(env.PREMIUM_HOSTS)
+  if (outside.length > 0) {
+    warn(
+      `PREMIUM_HOSTS lists ${outside.length} host(s) outside ${STOREFRONT_ZONE}; they get credentialed CORS to the API. Only list hosts we serve.`,
+      { hosts: outside },
+    )
   }
-  if (domain === "localhost" || domain.endsWith(".localhost")) {
-    return { ok: false, reason: "localhost is not allowed" }
-  }
-  // White-label subdomains of the main zone (e.g. medrunner.sc-market.space)
-  // are fine; the main site's own hosts are not.
-  const mainHosts = new Set([
-    ...mainSiteOrigins.map((o) => new URL(o).hostname),
-    ...mainSiteOrigins.map((o) => `www.${new URL(o).hostname}`),
-  ])
-  if (mainHosts.has(domain)) {
-    return { ok: false, reason: "The main site's own hosts are not allowed" }
-  }
-  return { ok: true, domain }
 }

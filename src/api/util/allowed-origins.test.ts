@@ -123,50 +123,57 @@ describe("custom domain cache", () => {
 
 describe("normalizeCustomDomain", () => {
   it.each([
-    ["Shop.Example.COM", "shop.example.com"],
-    ["  shop.example.com.  ", "shop.example.com"],
-    ["a-b.c.example.org", "a-b.c.example.org"],
+    ["Medrunner.SC-Market.space", "medrunner.sc-market.space"],
+    ["  itc.sc-market.space.  ", "itc.sc-market.space"],
+    ["redscar.sc-market.space", "redscar.sc-market.space"],
+    ["bwsc.sc-market.space", "bwsc.sc-market.space"],
+    ["red-fleet-7.sc-market.space", "red-fleet-7.sc-market.space"],
   ])("accepts %j as %j", async (input, expected) => {
     const { normalizeCustomDomain } = await import("./allowed-origins.js")
     expect(normalizeCustomDomain(input)).toEqual({ ok: true, domain: expected })
   })
 
   it.each([
+    // External domains an org controls (F-SF3)
+    "shop.example.com",
+    "shop.example-org.com",
+    "sc-market.space.example.com",
+    "evilsc-market.space",
+    // Not one label under the zone
+    "a.b.sc-market.space",
+    ".sc-market.space",
+    "sc-market.space",
+    // The site's own and reserved names
+    "www.sc-market.space",
+    "API.sc-market.space",
+    "admin.sc-market.space",
+    "staging.sc-market.space",
+    // Label rules
+    "-bad.sc-market.space",
+    "bad-.sc-market.space",
+    "a--b.sc-market.space",
+    "x.sc-market.space",
+    "under_score.sc-market.space",
+    // Not hostnames at all
     "localhost",
-    "foo.localhost",
     "127.0.0.1",
-    "10.0.0.5",
-    "intranet",
-    "https://shop.example.com",
-    "shop.example.com/path",
-    "-bad.example.com",
+    "https://medrunner.sc-market.space",
+    "medrunner.sc-market.space/path",
     "",
   ])("rejects %j", async (input) => {
     const { normalizeCustomDomain } = await import("./allowed-origins.js")
     expect(normalizeCustomDomain(input).ok).toBe(false)
   })
+})
 
-  it("rejects the main site's own hosts but allows white-label subdomains", async () => {
-    vi.resetModules()
-    const prev = { f: process.env.FRONTEND_URL, b: process.env.BACKEND_URL }
-    process.env.FRONTEND_URL = "https://sc-market.space"
-    process.env.BACKEND_URL = "https://api.sc-market.space"
-    try {
-      const { normalizeCustomDomain } = await import("./allowed-origins.js")
-      expect(normalizeCustomDomain("sc-market.space").ok).toBe(false)
-      expect(normalizeCustomDomain("www.sc-market.space").ok).toBe(false)
-      expect(normalizeCustomDomain("API.sc-market.space").ok).toBe(false)
-      // Live white-label domains are subdomains of the main zone.
-      expect(normalizeCustomDomain("medrunner.sc-market.space")).toEqual({
-        ok: true,
-        domain: "medrunner.sc-market.space",
-      })
-      expect(normalizeCustomDomain("sc-market.space.example.com").ok).toBe(true)
-    } finally {
-      for (const [k, v] of [["FRONTEND_URL", prev.f], ["BACKEND_URL", prev.b]] as const) {
-        if (v === undefined) delete process.env[k]
-        else process.env[k] = v
-      }
-    }
+describe("premiumHostsOutsideZone", () => {
+  it("lists only hosts not under sc-market.space", async () => {
+    const { premiumHostsOutsideZone } = await import("./allowed-origins.js")
+    expect(premiumHostsOutsideZone(undefined)).toEqual([])
+    expect(
+      premiumHostsOutsideZone(
+        "itc.sc-market.space, Shop.Example.com,,sc-market.space,evilsc-market.space",
+      ),
+    ).toEqual(["shop.example.com", "evilsc-market.space"])
   })
 })
