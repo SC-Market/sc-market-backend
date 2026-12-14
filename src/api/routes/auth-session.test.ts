@@ -21,6 +21,8 @@ const h = vi.hoisted(() => ({
   rotations: [] as string[],
   limiterHits: [] as string[],
   rotateThrows: false,
+  /** sids whose session has ended (isSessionLive answers false). */
+  deadSids: new Set<string>(),
 }))
 
 vi.mock("./v1/profiles/database.js", () => ({
@@ -35,6 +37,7 @@ vi.mock("../util/jwt.js", async (importOriginal) => {
   const original = await importOriginal<typeof import("../util/jwt.js")>()
   return {
     ...original,
+    isSessionLive: vi.fn(async (sid: string) => !h.deadSids.has(sid)),
     rotateRefreshToken: vi.fn(async (raw: string) => {
       if (h.rotateThrows) throw new Error("db down")
       h.rotations.push(raw)
@@ -66,6 +69,9 @@ vi.mock("../middleware/enhanced-ratelimiting.js", () => {
 const { setupAuthRoutes } = await import("./auth-routes.js")
 const { populateUser } = await import("../middleware/populate-user.js")
 const { generateAccessToken } = await import("../util/jwt.js")
+const { staticAllowlist } = await import("../util/allowed-origins.js")
+/** The site's own origin: the session check only rotates for it. */
+const SITE = staticAllowlist[0]
 
 function makeUser(overrides: Partial<User> = {}): User {
   return {
@@ -91,6 +97,18 @@ function makeApp() {
     const sessionUserId = req.headers["x-test-session-user"]
     if (typeof sessionUserId === "string") {
       req.user = h.users.get(sessionUserId)
+    }
+    // Stand-in for a Bearer API token (populateUser's api_tokens lookup).
+    const tokenUserId = req.headers["x-test-token-user"]
+    if (typeof tokenUserId === "string") {
+      req.user = h.users.get(tokenUserId)
+      req.__tokenInfo = {
+        id: "t1",
+        name: "t",
+        scopes: ["full"],
+        contractor_ids: [],
+      }
+      req.auth = { method: "token", tokenScopes: ["full"] }
     }
     next()
   })
@@ -143,6 +161,7 @@ describe("GET /api/auth/session", () => {
 
   it("anonymous (no cookies) → 200 { authenticated: false }, no-store, nothing cleared", async () => {
     const res = await request(makeApp()).get("/api/auth/session")
+      .set("Origin", SITE)
     expect(res.status).toBe(200)
     expect(res.body).toEqual({ authenticated: false })
     expect(res.headers["cache-control"]).toBe("no-store")
@@ -152,6 +171,7 @@ describe("GET /api/auth/session", () => {
 
   it("is charged to the auth refresh rate-limit bucket", async () => {
     await request(makeApp()).get("/api/auth/session")
+      .set("Origin", SITE)
     expect(h.limiterHits).toEqual(["authRefreshLimit"])
   })
 
@@ -163,6 +183,7 @@ describe("GET /api/auth/session", () => {
 
     const res = await request(makeApp())
       .get("/api/auth/session")
+      .set("Origin", SITE)
       .set("Cookie", [`scmarket.access=${access}`, "scmarket.refresh=refresh-1"])
 
     expect(res.status).toBe(200)
@@ -178,6 +199,7 @@ describe("GET /api/auth/session", () => {
 
     const res = await request(makeApp())
       .get("/api/auth/session")
+      .set("Origin", SITE)
       .set("Cookie", ["scmarket.access=not-a-valid-jwt", "scmarket.refresh=refresh-1"])
 
     expect(res.status).toBe(200)
@@ -196,6 +218,7 @@ describe("GET /api/auth/session", () => {
     const newAccess = access!.split(";")[0]
     const again = await request(makeApp())
       .get("/api/auth/session")
+      .set("Origin", SITE)
       .set("Cookie", [newAccess])
     expect(again.body).toEqual({ authenticated: true })
     expect(h.rotations).toEqual(["refresh-1"])
@@ -208,6 +231,7 @@ describe("GET /api/auth/session", () => {
 
     const res = await request(makeApp())
       .get("/api/auth/session")
+      .set("Origin", SITE)
       .set("Cookie", ["scmarket.refresh=refresh-1"])
 
     expect(res.body).toEqual({ authenticated: true })
@@ -217,6 +241,7 @@ describe("GET /api/auth/session", () => {
   it("invalid refresh → 200 false and clears the auth cookies (as refresh does)", async () => {
     const res = await request(makeApp())
       .get("/api/auth/session")
+      .set("Origin", SITE)
       .set("Cookie", ["scmarket.refresh=bogus"])
 
     expect(res.status).toBe(200)
@@ -234,6 +259,7 @@ describe("GET /api/auth/session", () => {
 
     const res = await request(makeApp())
       .get("/api/auth/session")
+      .set("Origin", SITE)
       .set("Cookie", ["scmarket.refresh=refresh-1"])
 
     expect(res.body).toEqual({ authenticated: false })
@@ -248,6 +274,7 @@ describe("GET /api/auth/session", () => {
 
     const res = await request(makeApp())
       .get("/api/auth/session")
+      .set("Origin", SITE)
       .set("Cookie", [`scmarket.access=${access}`])
 
     expect(res.body).toEqual({ authenticated: false })
@@ -260,6 +287,7 @@ describe("GET /api/auth/session", () => {
 
     const res = await request(makeApp())
       .get("/api/auth/session")
+      .set("Origin", SITE)
       .set("Cookie", ["scmarket.refresh=refresh-1"])
 
     expect(res.body).toEqual({ authenticated: false })
@@ -270,16 +298,48 @@ describe("GET /api/auth/session", () => {
 
     const res = await request(makeApp())
       .get("/api/auth/session")
+      .set("Origin", SITE)
       .set("Cookie", ["scmarket.refresh=refresh-1"])
 
     expect(res.body).toEqual({ authenticated: false })
     expect(clearedCookie(res, "scmarket.refresh")).toBe(true)
   })
 
+  it("a cross-site GET (no Origin, e.g. <img src>) never rotates the refresh token", async () => {
+    const user = makeUser()
+    h.users.set(user.user_id, user)
+    h.refreshTokens.set("refresh-1", user.user_id)
+
+    const res = await request(makeApp())
+      .get("/api/auth/session")
+      .set("Cookie", ["scmarket.refresh=refresh-1"])
+      .set("Sec-Fetch-Site", "cross-site")
+
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual({ authenticated: false })
+    expect(h.rotations).toEqual([])
+    expect(setCookies(res)).toEqual([])
+  })
+
+  it("a same-origin request without Origin (dev) still rotates", async () => {
+    const user = makeUser()
+    h.users.set(user.user_id, user)
+    h.refreshTokens.set("refresh-1", user.user_id)
+
+    const res = await request(makeApp())
+      .get("/api/auth/session")
+      .set("Cookie", ["scmarket.refresh=refresh-1"])
+      .set("Sec-Fetch-Site", "same-origin")
+
+    expect(res.body).toEqual({ authenticated: true })
+    expect(h.rotations).toEqual(["refresh-1"])
+  })
+
   it("rotation DB failure → 503 (frontend falls back to probing)", async () => {
     h.rotateThrows = true
     const res = await request(makeApp())
       .get("/api/auth/session")
+      .set("Origin", SITE)
       .set("Cookie", ["scmarket.refresh=refresh-1"])
 
     expect(res.status).toBe(503)
@@ -297,6 +357,7 @@ describe("GET /api/auth/session", () => {
 
       const res = await request(makeApp())
         .get("/api/auth/session")
+        .set("Origin", SITE)
         .set("x-test-session-user", user.user_id)
 
       expect(res.body).toEqual({ authenticated: true })
@@ -308,6 +369,7 @@ describe("GET /api/auth/session", () => {
 
       const res = await request(makeApp())
         .get("/api/auth/session")
+        .set("Origin", SITE)
         .set("x-test-session-user", user.user_id)
 
       expect(res.body).toEqual({ authenticated: false })
@@ -320,6 +382,7 @@ describe("GET /api/auth/session", () => {
 
       const res = await request(makeApp())
         .get("/api/auth/session")
+        .set("Origin", SITE)
         .set("Cookie", ["scmarket.refresh=refresh-1"])
 
       expect(res.body).toEqual({ authenticated: false })
@@ -385,5 +448,57 @@ describe("POST /api/auth/refresh (behaviour preserved after extracting the rotat
     process.env.JWT_AUTH_ENABLED = "false"
     const res = await request(makeApp()).post("/api/auth/refresh")
     expect(res.status).toBe(404)
+  })
+})
+
+describe("ended sessions and API tokens", () => {
+  beforeEach(() => {
+    process.env.SESSION_SECRET = "test-session-secret"
+    process.env.JWT_SECRET = "test-jwt-secret"
+    delete process.env.JWT_AUTH_ENABLED
+    h.users.clear()
+    h.deadSids.clear()
+  })
+
+  afterEach(restoreEnv)
+
+  it("an access token whose session ended no longer authenticates (L7)", async () => {
+    const user = makeUser()
+    h.users.set(user.user_id, user)
+    const sid = "6b0c1f55-0000-4000-8000-000000000001"
+    const access = generateAccessToken(user, { sid })
+
+    const live = await request(makeApp())
+      .get("/api/auth/session")
+      .set("Origin", SITE)
+      .set("Cookie", [`scmarket.access=${access}`])
+    expect(live.body).toEqual({ authenticated: true })
+
+    h.deadSids.add(sid)
+    const ended = await request(makeApp())
+      .get("/api/auth/session")
+      .set("Origin", SITE)
+      .set("Cookie", [`scmarket.access=${access}`])
+    expect(ended.body).toEqual({ authenticated: false })
+  })
+
+  it("API tokens can't list or end sessions (L9)", async () => {
+    const user = makeUser()
+    h.users.set(user.user_id, user)
+
+    const list = await request(makeApp())
+      .get("/auth/sessions")
+      .set("x-test-token-user", user.user_id)
+    expect(list.status).toBe(403)
+
+    const del = await request(makeApp())
+      .delete("/auth/sessions/6b0c1f55-0000-4000-8000-000000000002")
+      .set("x-test-token-user", user.user_id)
+    expect(del.status).toBe(403)
+  })
+
+  it("/auth/sessions without a user is 401", async () => {
+    const res = await request(makeApp()).get("/auth/sessions")
+    expect(res.status).toBe(401)
   })
 })

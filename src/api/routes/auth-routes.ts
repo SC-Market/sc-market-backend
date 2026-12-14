@@ -12,7 +12,7 @@ import {
   isStateRedirectPath,
   resolveSameOriginRedirect,
 } from "../util/oauth-state.js"
-import { isOriginAllowed } from "../util/allowed-origins.js"
+import { isOriginAllowed, isOriginAllowedAsync } from "../util/allowed-origins.js"
 import {
   mapErrorCodeToFrontend,
   CitizenIDErrorCodes,
@@ -31,7 +31,6 @@ import {
   revokeAllUserRefreshTokens,
   getUserSessions,
   revokeSessionById,
-  verifyAccessToken,
 } from "../util/jwt.js"
 import * as profileDb from "./v1/profiles/database.js"
 import {
@@ -712,6 +711,18 @@ export function setupAuthRoutes(app: Application, frontendUrl: URL): void {
   app.post("/auth/refresh", authRefreshLimit, refreshHandler) // legacy — remove after transition
 
   /**
+   * GET /api/auth/session may rotate the refresh token only when the site
+   * itself asks: a cross-origin fetch from an allowed origin (browsers always
+   * send Origin on those), or a same-origin request (dev setups). A plain
+   * cross-site GET (<img>, link prefetch) sends neither.
+   */
+  async function sessionCheckMayRotate(req: Request): Promise<boolean> {
+    const origin = req.get("origin")
+    if (origin) return isOriginAllowedAsync(origin).catch(() => false)
+    return req.get("sec-fetch-site") === "same-origin"
+  }
+
+  /**
    * Same rule the protected routes apply: populateUser drops banned and
    * tombstoned (deleted) users, userAuthorized rejects banned users and any
    * role other than user/admin.
@@ -734,10 +745,13 @@ export function setupAuthRoutes(app: Application, frontendUrl: URL): void {
    *
    *   - req.user already populated (passport session, JWT access cookie or
    *     Bearer token, via populateUser) → authenticated
-   *   - JWT mode with a refresh cookie (path=/api/auth, so it is sent here) →
-   *     the exact rotation POST /api/auth/refresh performs (new cookies are
-   *     set; an invalid/banned refresh clears them, as refresh does)
-   *   - otherwise → not authenticated, nothing cleared
+   *   - JWT mode with a refresh cookie (path=/api/auth, so it is sent here),
+   *     called by the site (sessionCheckMayRotate) → the exact rotation POST
+   *     /api/auth/refresh performs (new cookies are set; an invalid/banned
+   *     refresh clears them, as refresh does)
+   *   - otherwise → not authenticated, nothing rotated or cleared. A GET can
+   *     be fired by any page (<img src>); rotating there let third-party
+   *     sites log users out where the new cookie gets dropped.
    *
    * Rate limited with the refresh bucket: it replaces the page-load refresh.
    */
@@ -756,7 +770,7 @@ export function setupAuthRoutes(app: Application, frontendUrl: URL): void {
       }
 
       const rawRefresh = getRefreshTokenFromRequest(req)
-      if (!rawRefresh) {
+      if (!rawRefresh || !(await sessionCheckMayRotate(req))) {
         return res.json({ authenticated: false })
       }
 
@@ -790,28 +804,20 @@ export function setupAuthRoutes(app: Application, frontendUrl: URL): void {
     res.json({ success: true, message: "Logged out successfully" })
   })
 
+  // Session management is for the browser: an API token can't list the
+  // account's sessions (IPs, user agents) or end them.
+  function refuseApiTokens(req: Request, res: Response): boolean {
+    if (!req.__tokenInfo && req.auth?.method !== "token") return false
+    res.status(403).json({ error: "API tokens cannot manage sessions" })
+    return true
+  }
+
   // List active sessions (refresh tokens) for current user
   app.get("/auth/sessions", authSessionsLimit, async (req: Request, res: Response) => {
-    // Works with both JWT and session auth
+    // req.user comes from the session or the JWT cookie (populateUser).
     const userId = req.user?.user_id
-    if (!userId) {
-      // Try JWT
-      const accessToken = req.cookies?.["scmarket.access"]
-      if (accessToken) {
-        const payload = verifyAccessToken(accessToken)
-        if (payload) {
-          const sessions = await getUserSessions(payload.sub)
-          return res.json({ data: sessions.map(s => ({
-            token_id: s.token_id,
-            created_at: s.created_at,
-            expires_at: s.expires_at,
-            user_agent: s.user_agent,
-            ip_address: s.ip_address,
-          }))})
-        }
-      }
-      return res.status(401).json({ error: "Unauthenticated" })
-    }
+    if (!userId) return res.status(401).json({ error: "Unauthenticated" })
+    if (refuseApiTokens(req, res)) return
     const sessions = await getUserSessions(userId)
     return res.json({ data: sessions.map(s => ({
       token_id: s.token_id,
@@ -826,6 +832,7 @@ export function setupAuthRoutes(app: Application, frontendUrl: URL): void {
   app.delete("/auth/sessions/:tokenId", authSessionsLimit, async (req: Request, res: Response) => {
     const userId = req.user?.user_id
     if (!userId) return res.status(401).json({ error: "Unauthenticated" })
+    if (refuseApiTokens(req, res)) return
     // refresh_tokens.token_id is a uuid: a malformed id names no session.
     if (!isUuid(req.params.tokenId)) {
       return res.status(404).json({ error: "Session not found" })
