@@ -152,6 +152,10 @@ import {
 } from "./api/util/allowed-origins.js"
 import { csrfProtection } from "./api/middleware/csrf.js"
 import { createSocketAllowRequest } from "./api/middleware/socket-origin.js"
+import {
+  duplicateAuthCookies,
+  rejectDuplicateAuthCookies,
+} from "./api/middleware/duplicate-auth-cookies.js"
 import { customOriginGuard } from "./api/middleware/custom-origin.js"
 import { applySiteRolePolicy } from "./api/util/site-admin-policy.js"
 import { getMfaEnforcement } from "./services/mfa/config.js"
@@ -341,6 +345,11 @@ app.options("/api/v2/integrations/scmdb/ingest/*", cors({ origin: "https://scmdb
 app.post("/api/v2/integrations/scmdb/ingest/*", cors({ origin: "https://scmdb.net" }))
 
 app.use(cors(corsOptions))
+// Cookie tossing: refuse requests carrying an auth cookie name twice (a
+// sibling subdomain can plant parent-domain copies). After cors() so the
+// frontend can read the 400; before anything reads the cookies to
+// authenticate (populateUser, passport).
+app.use(rejectDuplicateAuthCookies)
 // CSRF: unsafe methods need an allowed Origin and a JSON body (see csrf.ts).
 // After cors() so a rejection still carries CORS headers for allowed origins
 // and the frontend can read the error.
@@ -488,6 +497,12 @@ function onlyForHandshake(middleware: RequestHandler): RequestHandler {
 }
 
 // WebSocket auth: try JWT cookie first, fall back to session
+io.engine.use(
+  onlyForHandshake((req: Request, _res: Response, next: NextFunction) => {
+    if (duplicateAuthCookies(req.headers.cookie).length === 0) return next()
+    next(new Error("Duplicate auth cookies"))
+  }),
+)
 io.engine.use(onlyForHandshake(cookieParser()))
 io.engine.use(onlyForHandshake(sessionMiddleware))
 io.engine.use(onlyForHandshake(passport.session()))
