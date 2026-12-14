@@ -33868,6 +33868,7 @@
 						}
 					}
 				},
+				"description": "Browser sessions only (tsoa-auth SESSION_ONLY_PREFIXES). An account with\ntwo-factor authentication must also confirm with a code (step-up).",
 				"summary": "Request account deletion",
 				"tags": [
 					"Accounts V2"

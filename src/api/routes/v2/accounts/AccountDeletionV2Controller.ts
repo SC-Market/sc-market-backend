@@ -2,6 +2,7 @@ import { Post, Get, Route, Tags, Request, Body, Security } from "tsoa"
 import { Request as ExpressRequest } from "express"
 import { BaseController } from "../base/BaseController.js"
 import * as accountDeletionService from "../../../../services/account-deletion/account-deletion.service.js"
+import { getMfaService } from "../../../../services/mfa/instance.js"
 
 interface RequestDeletionBody {
   reason?: string
@@ -30,7 +31,11 @@ export class AccountDeletionV2Controller extends BaseController {
     super(request)
   }
 
-  /** @summary Request account deletion */
+  /**
+   * Browser sessions only (tsoa-auth SESSION_ONLY_PREFIXES). An account with
+   * two-factor authentication must also confirm with a code (step-up).
+   * @summary Request account deletion
+   */
   @Security("loggedin")
   @Post("delete")
   public async requestDeletion(
@@ -39,6 +44,7 @@ export class AccountDeletionV2Controller extends BaseController {
   ): Promise<RequestDeletionResponse> {
     this.request = request
     const userId = this.getUserId()
+    if (await getMfaService().isEnrolled(userId)) await this.requireStepUp()
 
     const result = await accountDeletionService.requestDeletion(
       userId,
