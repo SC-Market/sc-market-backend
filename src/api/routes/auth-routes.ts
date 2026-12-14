@@ -11,7 +11,7 @@ import {
   verifySignedStateToken,
   resolveSameOriginRedirect,
 } from "../util/oauth-state.js"
-import { isOriginAllowed } from "../util/allowed-origins.js"
+import { isOriginAllowedAsync } from "../util/allowed-origins.js"
 import {
   mapErrorCodeToFrontend,
   CitizenIDErrorCodes,
@@ -126,11 +126,13 @@ export function setupAuthRoutes(app: Application, frontendUrl: URL): void {
   // Resolve the base URL for post-auth redirects.
   // SECURITY: Only allow origins that are in the CORS allowlist (static + registered custom domains).
   // This prevents open redirect attacks where an attacker crafts a login URL with origin=https://evil.com.
-  function getRedirectBase(origin: string): URL {
+  // Async: refreshes a stale custom-domain cache, so a revoked storefront host
+  // is not judged against the old list.
+  async function getRedirectBase(origin: string): Promise<URL> {
     if (!origin) return frontendUrl
     try {
       const url = new URL(origin)
-      if (isOriginAllowed(url.origin)) {
+      if (await isOriginAllowedAsync(url.origin)) {
         return url
       }
     } catch { /* invalid origin */ }
@@ -234,7 +236,7 @@ export function setupAuthRoutes(app: Application, frontendUrl: URL): void {
       })
 
       // Resolve redirect base from origin in state
-      const redirectBase = getRedirectBase(verified.origin)
+      const redirectBase = await getRedirectBase(verified.origin)
 
       // Hand the (now browser-bound) intent to the verify callback. Only
       // "link" may attach Discord to the logged-in account.
@@ -392,7 +394,7 @@ export function setupAuthRoutes(app: Application, frontendUrl: URL): void {
         delete req.session.citizenid_origin
       }
 
-      const redirectBase = getRedirectBase(citizenidOrigin)
+      const redirectBase = await getRedirectBase(citizenidOrigin)
 
       // Check for OAuth errors
       if (query.error) {

@@ -147,7 +147,6 @@ const discord_backend_url = new URL(env.DISCORD_BACKEND_URL)
 const discord_bot_url = new URL(env.DISCORD_BOT_URL || "http://localhost:8081")
 
 import {
-  isOriginAllowed,
   isOriginAllowedAsync,
   logPremiumHostsConfig,
 } from "./api/util/allowed-origins.js"
@@ -462,12 +461,17 @@ const io = new Server(httpServer, {
   }),
   cors: {
     credentials: true,
+    // Async, like allowRequest: a stale custom-domain cache is refreshed
+    // first, so a revoked host is not judged against the old list.
     origin: (origin, callback) => {
-      if (!origin || isOriginAllowed(origin)) {
+      if (!origin) {
         callback(null, true)
-      } else {
-        callback(null, false)
+        return
       }
+      isOriginAllowedAsync(origin).then(
+        (allowed) => callback(null, allowed),
+        () => callback(null, false),
+      )
     },
   },
 })

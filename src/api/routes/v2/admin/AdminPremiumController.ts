@@ -25,10 +25,8 @@ import { getKnex } from "../../../../clients/database/knex-db.js"
 import { ErrorCode } from "../../v1/util/error-codes.js"
 import { involvesTestParty } from "../../../../services/test-accounts/isolation.js"
 import { auditLogService } from "../../../../services/audit-log/audit-log.service.js"
-import {
-  invalidateCustomDomainCache,
-  normalizeCustomDomain,
-} from "../../../util/allowed-origins.js"
+import { normalizeCustomDomain } from "../../../util/allowed-origins.js"
+import { afterStorefrontDomainChange } from "../../../../services/storefront/revoke-origin.js"
 
 export type PremiumTierName = "white_label"
 
@@ -213,10 +211,14 @@ export class AdminPremiumController extends BaseController {
       revoked_at: null,
     }
     if (custom_domain !== undefined) update.custom_domain = domain || null
+    let previousDomain: string | null = null
     try {
       const existing = await knex("org_premium_tiers")
         .where({ contractor_id: contractorId })
         .first()
+      previousDomain = existing?.revoked_at
+        ? null
+        : (existing?.custom_domain ?? null)
       if (existing) {
         await knex("org_premium_tiers")
           .where({ contractor_id: contractorId })
@@ -241,7 +243,7 @@ export class AdminPremiumController extends BaseController {
       subjectId: contractorId,
       metadata: { tier, custom_domain: domain ?? null },
     })
-    invalidateCustomDomainCache()
+    await afterStorefrontDomainChange(previousDomain, row?.custom_domain)
     if (!row) this.throwNotFound("Premium tier", spectrum_id)
     return toApi(row)
   }
@@ -265,6 +267,7 @@ export class AdminPremiumController extends BaseController {
     const contractorId = await this.contractorIdFor(spectrum_id)
     await this.refuseTestOrg(contractorId)
 
+    const previousDomain = await this.activeDomain(contractorId)
     let updated: number
     try {
       updated = await getKnex()("org_premium_tiers")
@@ -286,7 +289,7 @@ export class AdminPremiumController extends BaseController {
       subjectId: contractorId,
       metadata: { custom_domain: domain ?? null },
     })
-    invalidateCustomDomainCache()
+    await afterStorefrontDomainChange(previousDomain, row?.custom_domain)
     if (!row) this.throwNotFound("Premium tier", spectrum_id)
     return toApi(row)
   }
@@ -307,6 +310,7 @@ export class AdminPremiumController extends BaseController {
     this.requireAdmin()
     await this.requireStepUp()
     const contractorId = await this.contractorIdFor(spectrum_id)
+    const previousDomain = await this.activeDomain(contractorId)
     const updated = await getKnex()("org_premium_tiers")
       .where({ contractor_id: contractorId })
       .whereNull("revoked_at")
@@ -318,7 +322,9 @@ export class AdminPremiumController extends BaseController {
       subjectType: "contractor",
       subjectId: contractorId,
     })
-    invalidateCustomDomainCache()
+    // Remove the Pages custom domain and the DNS record by hand:
+    // docs/storefront-grants.md.
+    await afterStorefrontDomainChange(previousDomain, null)
     return { message: "Premium tier revoked" }
   }
 
@@ -330,6 +336,17 @@ export class AdminPremiumController extends BaseController {
       .first("contractor_id")
     if (!row) this.throwNotFound("Contractor", spectrumId)
     return row.contractor_id
+  }
+
+  /** The custom domain of the org's active tier, if any. */
+  private async activeDomain(contractorId: string): Promise<string | null> {
+    const row: { custom_domain: string | null } | undefined = await getKnex()(
+      "org_premium_tiers",
+    )
+      .where({ contractor_id: contractorId })
+      .whereNull("revoked_at")
+      .first("custom_domain")
+    return row?.custom_domain ?? null
   }
 
   private async premiumRow(

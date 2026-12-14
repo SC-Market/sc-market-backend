@@ -137,7 +137,12 @@ export function isCacheStale(): boolean {
   return Date.now() - cacheTimestamp > CACHE_TTL
 }
 
-/** Check if an origin is in the static allowlist or the custom domain cache. */
+/**
+ * Check if an origin is in the static allowlist or the custom domain cache,
+ * without refreshing it: the cache can be up to MAX_STALENESS old in a
+ * process that did not handle a revoke. Request paths use
+ * isOriginAllowedAsync.
+ */
 export function isOriginAllowed(origin: string): boolean {
   if (staticAllowlist.includes(origin)) return true
   return getCustomDomainCache().includes(origin)
