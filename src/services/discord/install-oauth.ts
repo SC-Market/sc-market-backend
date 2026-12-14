@@ -109,6 +109,10 @@ export type InstallOutcome =
 // State
 
 function stateKey(secret: string): Buffer {
+  // Never sign or verify with an empty key (SESSION_SECRET unset).
+  if (!secret) {
+    throw new Error("SESSION_SECRET is required to sign install state")
+  }
   return createHmac("sha256", secret)
     .update("scmarket:discord-install-state:v1")
     .digest()
