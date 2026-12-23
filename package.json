@@ -60,7 +60,7 @@
     "pg": "^8.16.0",
     "qrcode-generator": "2.0.4",
     "rate-limiter-flexible": "^7.1.1",
-    "sanitize-html": "^2.18.1",
+    "sanitize-html": "^2.18.2",
     "sitemap": "^8.0.0",
     "socket.io": "^4.8.4",
     "typescript": "^5.2.2",
